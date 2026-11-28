@@ -182,6 +182,25 @@ namespace TerminatorSetup
             string dest = txtDir.Text.Trim();
             try
             {
+                SetStatus("Остановка запущенных процессов...");
+                foreach (var p in Process.GetProcessesByName("Terminator Panel"))
+                {
+                    try { p.Kill(); p.WaitForExit(2000); } catch { }
+                }
+                foreach (var p in Process.GetProcessesByName("node"))
+                {
+                    try
+                    {
+                        string exe = p.MainModule != null ? p.MainModule.FileName : "";
+                        if (exe.StartsWith(dest, StringComparison.OrdinalIgnoreCase))
+                        {
+                            p.Kill();
+                            p.WaitForExit(2000);
+                        }
+                    }
+                    catch { }
+                }
+
                 SetStatus("Распаковка файлов в " + dest + "...");
                 Directory.CreateDirectory(dest);
 
