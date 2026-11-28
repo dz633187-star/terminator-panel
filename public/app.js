@@ -1,0 +1,1400 @@
+const state = {
+  connected: false,
+  demoMode: false,
+  host: '192.168.1.25',
+  port: 22,
+  username: 'terminator',
+  availableKeys: [],
+  telemetry: null,
+  livePolling: true,
+  telemetryTimer: null,
+  telemetryBusy: false,
+  lastNet: null,
+  history: { cpu: [], ram: [], gpu: [], net: [] },
+  sites: [],
+  siteChecks: {},
+  containers: [],
+  images: [],
+  services: [],
+  servicesFilter: 'all',
+  sftpPath: '/home/terminator',
+  sftpItems: [],
+  editingFilePath: null,
+  logsWs: null,
+  passwords: [],
+  revealedPasswords: new Set(),
+  sitesSource: 'all',
+  dockerState: 'all',
+  dockerTab: 'containers',
+  currentLogsId: null,
+  termTabs: [],
+  activeTermId: null,
+  termCounter: 0,
+};
+
+const DEMO_DATA = {
+  telemetry: {
+    hostname: 'terminator-srv',
+    os: 'Ubuntu 24.04.1 LTS',
+    kernel: '6.8.0-45-generic',
+    uptime: '14 days, 6 hours',
+    load: '0.42 0.38 0.31',
+    cores: 8,
+    cpuPercent: 18,
+    memUsedMb: 5420,
+    memTotalMb: 16384,
+    diskUsedGb: 112,
+    diskTotalGb: 476,
+    diskPercent: 24,
+    gpu: { available: true, name: 'NVIDIA RTX 3060', utilPercent: 12, memUsedMb: 1420, memTotalMb: 12288, tempC: 46 },
+    dockerAvailable: true,
+    dockerVersion: 'Docker version 27.3.1',
+  },
+  sites: [
+    { name: 'portainer.local', url: 'https://192.168.1.25:9443', fallbackUrl: 'https://192.168.1.25:9443', port: 9443, protocol: 'https', source: 'docker', target: 'portainer (→ :9443)', ssl: true },
+    { name: 'grafana.home', url: 'http://192.168.1.25:3000', fallbackUrl: 'http://192.168.1.25:3000', port: 3000, protocol: 'http', source: 'nginx', target: 'http://127.0.0.1:3000', ssl: false },
+    { name: 'gitea.home', url: 'http://192.168.1.25:3001', fallbackUrl: 'http://192.168.1.25:3001', port: 3001, protocol: 'http', source: 'docker', target: 'gitea (→ :3000)', ssl: false },
+    { name: 'vaultwarden.home', url: 'https://vaultwarden.home', fallbackUrl: 'http://192.168.1.25:8088', port: 443, protocol: 'https', source: 'caddy', target: '127.0.0.1:8088', ssl: true },
+    { name: 'jellyfin', url: 'http://192.168.1.25:8096', fallbackUrl: 'http://192.168.1.25:8096', port: 8096, protocol: 'http', source: 'port', target: 'process: jellyfin', ssl: false },
+  ],
+  containers: [
+    { id: 'a1b2c3d4e5f6', shortId: 'a1b2c3d4e5f6', name: 'nginx-proxy', image: 'nginx:1.27-alpine', state: 'running', status: 'Up 14 days', ports: '0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp', composeProject: 'infra', cpu: '0.42%', mem: '28MiB / 16GiB' },
+    { id: 'b2c3d4e5f6a1', shortId: 'b2c3d4e5f6a1', name: 'portainer', image: 'portainer/portainer-ce:latest', state: 'running', status: 'Up 14 days', ports: '0.0.0.0:9443->9443/tcp', composeProject: 'infra', cpu: '1.15%', mem: '64MiB / 16GiB' },
+    { id: 'c3d4e5f6a1b2', shortId: 'c3d4e5f6a1b2', name: 'grafana', image: 'grafana/grafana:11.2.0', state: 'running', status: 'Up 9 days', ports: '0.0.0.0:3000->3000/tcp', composeProject: 'monitoring', cpu: '2.30%', mem: '185MiB / 16GiB' },
+    { id: 'd4e5f6a1b2c3', shortId: 'd4e5f6a1b2c3', name: 'postgres-main', image: 'postgres:16-alpine', state: 'running', status: 'Up 14 days', ports: '127.0.0.1:5432->5432/tcp', composeProject: 'db', cpu: '0.88%', mem: '240MiB / 16GiB' },
+    { id: 'e5f6a1b2c3d4', shortId: 'e5f6a1b2c3d4', name: 'watchtower', image: 'containrrr/watchtower:latest', state: 'exited', status: 'Exited (0) 2 days ago', ports: '', composeProject: 'infra', cpu: '—', mem: '—' },
+  ],
+  images: [
+    { id: 'sha256:91a8f...', repository: 'nginx', tag: '1.27-alpine', size: '43.2MB', created: '3 weeks ago' },
+    { id: 'sha256:44b1c...', repository: 'grafana/grafana', tag: '11.2.0', size: '412MB', created: '1 month ago' },
+    { id: 'sha256:72d0e...', repository: 'postgres', tag: '16-alpine', size: '248MB', created: '2 months ago' },
+  ],
+};
+
+// --- Helpers ---
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => [...document.querySelectorAll(sel)];
+
+function toast(msg, type = 'ok') {
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  el.textContent = msg;
+  $('#toasts').appendChild(el);
+  setTimeout(() => el.remove(), 3400);
+}
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json' },
+    ...opts,
+  });
+  const data = await res.json();
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data;
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+// --- Navigation ---
+function switchView(viewName) {
+  $$('.nav-item').forEach((btn) => btn.classList.toggle('active', btn.dataset.view === viewName));
+  $$('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${viewName}`));
+  if (viewName === 'files' && state.connected && state.sftpItems.length === 0) {
+    loadSftpDir(state.sftpPath);
+  } else if (viewName === 'services' && state.connected && state.services.length === 0) {
+    loadServices();
+  }
+  if (viewName === 'ssh') {
+    if (state.termTabs.length === 0) {
+      createTerminalTab();
+    } else {
+      const active = state.termTabs.find((t) => t.id === state.activeTermId);
+      if (active) setTimeout(() => active.fitAddon.fit(), 40);
+    }
+  }
+}
+
+$$('.nav-item').forEach((btn) => btn.addEventListener('click', () => switchView(btn.dataset.view)));
+$$('[data-jump]').forEach((btn) => btn.addEventListener('click', () => switchView(btn.dataset.jump)));
+$('#btnQuickSsh').addEventListener('click', () => switchView('ssh'));
+
+// --- Status & Connection ---
+function updateConnectionUI() {
+  const led = $('#connLed');
+  const txt = $('#connStateText');
+  const btn = $('#btnConnectModal');
+  $('#serverTargetLabel').textContent = `${state.username}@${state.host}`;
+
+  led.classList.remove('ok', 'demo');
+  if (state.connected) {
+    led.classList.add('ok');
+    txt.textContent = 'Подключено';
+    btn.textContent = 'Настройки SSH';
+    $('#btnDisconnect').style.display = 'inline-flex';
+  } else if (state.demoMode) {
+    led.classList.add('demo');
+    txt.textContent = 'Демо-режим';
+    btn.textContent = 'Подключить SSH';
+    $('#btnDisconnect').style.display = 'none';
+  } else {
+    txt.textContent = 'Не подключено';
+    btn.textContent = 'Подключить SSH';
+    $('#btnDisconnect').style.display = 'none';
+  }
+}
+
+async function fetchStatus() {
+  try {
+    const data = await api('/api/status');
+    state.connected = data.connected;
+    state.host = data.host;
+    state.port = data.port;
+    state.username = data.username;
+    state.availableKeys = data.availableKeys || [];
+    $('#inpHost').value = state.host;
+    $('#inpPort').value = state.port;
+    $('#inpUser').value = state.username;
+    $('#keyHint').textContent =
+      state.availableKeys.length > 0
+        ? `Найдены ключи в ~/.ssh/: ${state.availableKeys.join(', ')}`
+        : 'Локальные SSH-ключи не найдены — используйте пароль';
+    updateConnectionUI();
+    await fetchPasswords();
+    if (!state.connected && state.availableKeys.length > 0) {
+      try {
+        const autoRes = await api('/api/connect', {
+          method: 'POST',
+          body: JSON.stringify({ host: state.host, port: state.port, username: state.username, useKey: true }),
+        });
+        state.connected = autoRes.connected;
+        updateConnectionUI();
+        if (state.connected) toast(`Автоподключение к ${state.username}@${state.host}`);
+      } catch (_) {}
+    }
+    if (state.connected) {
+      startLivePolling();
+      await refreshAll();
+    }
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+function startLivePolling() {
+  stopLivePolling();
+  updateLiveButton();
+  state.telemetryTimer = setInterval(async () => {
+    if (!state.livePolling) return;
+    if (state.demoMode) {
+      // Subtle realistic demo jitter
+      const t = state.telemetry;
+      if (t) {
+        t.cpuPercent = Math.max(4, Math.min(95, t.cpuPercent + Math.round((Math.random() - 0.5) * 6)));
+        if (t.gpu?.available) {
+          t.gpu.utilPercent = Math.max(2, Math.min(95, t.gpu.utilPercent + Math.round((Math.random() - 0.5) * 6)));
+        }
+        renderTelemetry();
+      }
+      return;
+    }
+    if (!state.connected || state.telemetryBusy) return;
+    state.telemetryBusy = true;
+    try {
+      const res = await api('/api/telemetry');
+      state.telemetry = res.telemetry;
+      renderTelemetry();
+    } catch (_) {
+    } finally {
+      state.telemetryBusy = false;
+    }
+  }, 2000);
+}
+
+function stopLivePolling() {
+  if (state.telemetryTimer) {
+    clearInterval(state.telemetryTimer);
+    state.telemetryTimer = null;
+  }
+}
+
+function updateLiveButton() {
+  const btn = $('#btnLiveToggle');
+  btn.textContent = state.livePolling ? 'Live: ВКЛ' : 'Live: ПАУЗА';
+  btn.classList.toggle('btn-live-on', state.livePolling);
+}
+
+async function refreshAll() {
+  if (state.demoMode) {
+    state.telemetry = JSON.parse(JSON.stringify(DEMO_DATA.telemetry));
+    state.sites = JSON.parse(JSON.stringify(DEMO_DATA.sites));
+    state.containers = JSON.parse(JSON.stringify(DEMO_DATA.containers));
+    state.images = JSON.parse(JSON.stringify(DEMO_DATA.images));
+    renderAll();
+    return;
+  }
+  if (!state.connected) return;
+  try {
+    const [teleRes, sitesRes, dockerRes] = await Promise.all([
+      api('/api/telemetry'),
+      api('/api/sites'),
+      api('/api/docker'),
+    ]);
+    state.telemetry = teleRes.telemetry;
+    state.sites = sitesRes.sites || [];
+    state.containers = dockerRes.containers || [];
+    state.images = dockerRes.images || [];
+    if (dockerRes.dockerError) {
+      toast(`Docker: ${dockerRes.dockerError}`, 'err');
+    }
+    renderAll();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+// --- Rendering ---
+function renderAll() {
+  renderTelemetry();
+  renderSites();
+  populateSiteSelect();
+  renderDocker();
+  renderOverviewLists();
+  renderPasswords();
+}
+
+function pushHistory(key, val) {
+  const arr = state.history[key];
+  arr.push(val);
+  if (arr.length > 30) arr.shift();
+}
+
+function drawSparkline(svgId, values, maxVal = 100, color = '#f59e0b') {
+  const svg = $(svgId);
+  if (!svg || values.length < 2) return;
+  const w = 200;
+  const h = 32;
+  const max = Math.max(maxVal, ...values, 1);
+  const pts = values.map((v, i) => {
+    const x = (i / (values.length - 1)) * w;
+    const y = h - 2 - (Math.min(v, max) / max) * (h - 6);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  svg.innerHTML = `<polyline fill="none" stroke="${color}" stroke-width="1.8" points="${pts.join(' ')}" />`;
+}
+
+function formatRate(bytesPerSec) {
+  if (bytesPerSec >= 1024 * 1024) return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} МБ/с`;
+  return `${Math.round(bytesPerSec / 1024)} КБ/с`;
+}
+
+function updateAlerts() {
+  const alerts = [];
+  if (state.telemetry?.diskPercent >= 90) alerts.push(`Диск заполнен на ${state.telemetry.diskPercent}%`);
+  const exited = state.containers.filter((c) => c.state !== 'running');
+  if (exited.length > 0) alerts.push(`${exited.length} конт. остановлено`);
+  const btn = $('#btnAlertBadge');
+  if (alerts.length > 0 && (state.connected || state.demoMode)) {
+    btn.textContent = `⚠ ${alerts.length}`;
+    btn.title = alerts.join(' · ');
+    btn.classList.remove('hidden');
+  } else {
+    btn.classList.add('hidden');
+  }
+}
+
+function renderTelemetry() {
+  const t = state.telemetry;
+  if (!t) return;
+  const ramPct = t.memTotalMb ? Math.round((t.memUsedMb / t.memTotalMb) * 100) : 0;
+
+  let rxRate = 0;
+  let txRate = 0;
+  const now = Date.now();
+  if (t.netRxBytes !== undefined && state.lastNet) {
+    const dt = Math.max(0.5, (now - state.lastNet.ts) / 1000);
+    rxRate = Math.max(0, (t.netRxBytes - state.lastNet.rx) / dt);
+    txRate = Math.max(0, (t.netTxBytes - state.lastNet.tx) / dt);
+  }
+  if (t.netRxBytes !== undefined) {
+    state.lastNet = { rx: t.netRxBytes, tx: t.netTxBytes, ts: now };
+  }
+
+  pushHistory('cpu', t.cpuPercent);
+  pushHistory('ram', ramPct);
+  pushHistory('gpu', t.gpu?.available ? t.gpu.utilPercent : 0);
+  pushHistory('net', Math.round((rxRate + txRate) / 1024));
+
+  $('#topCpu').textContent = `${t.cpuPercent}%`;
+  $('#topRam').textContent = `${(t.memUsedMb / 1024).toFixed(1)}/${(t.memTotalMb / 1024).toFixed(0)}G`;
+  $('#topDisk').textContent = `${t.diskPercent}%`;
+  $('#topGpu').textContent = t.gpu?.available ? `${t.gpu.utilPercent}%` : '—';
+  $('#topNet').textContent = formatRate(rxRate + txRate);
+  $('#topUptime').textContent = t.uptime || '—';
+
+  $('#railOs').textContent = t.os;
+  $('#railKernel').textContent = t.kernel;
+  $('#railLoad').textContent = t.load;
+
+  $('#ovCpuVal').textContent = `${t.cpuPercent}%`;
+  $('#ovCpuBar').style.width = `${t.cpuPercent}%`;
+  $('#ovCpuSub').textContent = `${t.cores} ядер · load ${t.load}`;
+  drawSparkline('#sparkCpu', state.history.cpu, 100, '#f59e0b');
+
+  $('#ovRamVal').textContent = `${ramPct}%`;
+  $('#ovRamBar').style.width = `${ramPct}%`;
+  $('#ovRamSub').textContent = `${t.memUsedMb} / ${t.memTotalMb} МБ`;
+  drawSparkline('#sparkRam', state.history.ram, 100, '#38bdf8');
+
+  $('#ovDiskVal').textContent = `${t.diskPercent}%`;
+  $('#ovDiskBar').style.width = `${t.diskPercent}%`;
+  $('#ovDiskSub').textContent = `${t.diskUsedGb} / ${t.diskTotalGb} ГБ`;
+
+  if (t.gpu?.available) {
+    $('#ovGpuVal').textContent = `${t.gpu.utilPercent}%`;
+    $('#ovGpuBar').style.width = `${t.gpu.utilPercent}%`;
+    const vram = t.gpu.memTotalMb ? `${t.gpu.memUsedMb}/${t.gpu.memTotalMb} МБ` : '';
+    const temp = t.gpu.tempC !== null ? ` · ${t.gpu.tempC}°C` : '';
+    $('#ovGpuSub').textContent = `${t.gpu.name}${vram ? ' · ' + vram : ''}${temp}`;
+    drawSparkline('#sparkGpu', state.history.gpu, 100, '#22c55e');
+  } else {
+    $('#ovGpuVal').textContent = '—';
+    $('#ovGpuBar').style.width = '0%';
+    $('#ovGpuSub').textContent = 'GPU не обнаружена';
+  }
+
+  $('#ovNetVal').textContent = formatRate(rxRate + txRate);
+  $('#ovNetSub').textContent = `↓ ${formatRate(rxRate)} · ↑ ${formatRate(txRate)}`;
+  drawSparkline('#sparkNet', state.history.net, 100, '#a78bfa');
+
+  updateAlerts();
+
+  const running = state.containers.filter((c) => c.state === 'running').length;
+  $('#ovSummaryVal').textContent = `${running} / ${state.sites.length}`;
+  $('#ovRunCount').textContent = running;
+  $('#ovSiteCount').textContent = state.sites.length;
+  $('#ovDockerVer').textContent = t.dockerAvailable ? t.dockerVersion : 'Docker не обнаружен';
+
+  $('#navSitesCount').textContent = state.sites.length;
+  $('#navDockerCount').textContent = state.containers.length;
+}
+
+function renderOverviewLists() {
+  const ovSites = $('#ovSitesList');
+  if (state.sites.length === 0) {
+    ovSites.innerHTML = '<div class="empty-inline">Сайты не обнаружены</div>';
+  } else {
+    ovSites.innerHTML = state.sites
+      .slice(0, 5)
+      .map(
+        (s) => `
+      <div class="compact-row">
+        <div class="compact-main">
+          <span class="compact-name">${escapeHtml(s.name)}</span>
+          <span class="compact-sub mono">${escapeHtml(s.source)} · :${s.port}</span>
+        </div>
+        <a class="btn btn-secondary btn-sm" href="${escapeHtml(s.url)}" target="_blank" rel="noopener">Открыть</a>
+      </div>`
+      )
+      .join('');
+  }
+
+  const ovDocker = $('#ovDockerList');
+  if (state.containers.length === 0) {
+    ovDocker.innerHTML = '<div class="empty-inline">Контейнеры не обнаружены</div>';
+  } else {
+    ovDocker.innerHTML = state.containers
+      .slice(0, 5)
+      .map((c) => {
+        const isUp = c.state === 'running';
+        return `
+      <div class="compact-row">
+        <div class="compact-main">
+          <span class="compact-name"><span class="dot ${isUp ? 'dot-ok' : 'dot-bad'}"></span>${escapeHtml(c.name)}</span>
+          <span class="compact-sub mono">${escapeHtml(c.image)}</span>
+        </div>
+        <span class="badge ${isUp ? 'badge-ok' : 'badge-bad'}">${escapeHtml(c.state)}</span>
+      </div>`;
+      })
+      .join('');
+  }
+}
+
+function renderSites() {
+  const q = $('#sitesSearch').value.trim().toLowerCase();
+  const filtered = state.sites.filter((s) => {
+    if (state.sitesSource !== 'all' && s.source !== state.sitesSource) return false;
+    if (!q) return true;
+    return (
+      s.name.toLowerCase().includes(q) ||
+      s.url.toLowerCase().includes(q) ||
+      String(s.port).includes(q) ||
+      (s.target || '').toLowerCase().includes(q)
+    );
+  });
+
+  const grid = $('#sitesGrid');
+  if (filtered.length === 0) {
+    grid.innerHTML = '<div class="panel empty-state">Сайты по заданному фильтру не найдены</div>';
+    return;
+  }
+
+  grid.innerHTML = filtered
+    .map((s) => {
+      const code = state.siteChecks[s.port];
+      let statusBadge = '<span class="badge">Не проверен</span>';
+      if (code !== undefined) {
+        if (code >= 200 && code < 400) statusBadge = `<span class="badge badge-ok">HTTP ${code}</span>`;
+        else if (code === 0) statusBadge = `<span class="badge badge-bad">Нет ответа</span>`;
+        else statusBadge = `<span class="badge badge-amber">HTTP ${code}</span>`;
+      }
+      return `
+      <div class="site-card">
+        <div class="site-top">
+          <div>
+            <div class="site-name">${escapeHtml(s.name)}</div>
+            <a class="site-url mono" href="${escapeHtml(s.url)}" target="_blank" rel="noopener">${escapeHtml(s.url)}</a>
+          </div>
+          ${statusBadge}
+        </div>
+        <div class="site-meta mono">
+          <span class="badge">${escapeHtml(s.source)}</span>
+          <span>:${s.port}</span>
+          <span>→ ${escapeHtml(s.target)}</span>
+        </div>
+        <div class="site-actions">
+          <div style="display:flex;gap:6px">
+            <button class="btn btn-ghost btn-sm" onclick="copyText('${escapeHtml(s.url)}')">Копировать</button>
+            <button class="btn btn-ghost btn-sm mono" onclick="toggleSiteProto('${escapeHtml(s.url)}')">${s.protocol === 'https' ? 'HTTPS' : 'HTTP'}</button>
+          </div>
+          <a class="btn btn-secondary btn-sm" href="${escapeHtml(s.url)}" target="_blank" rel="noopener">Открыть сайт</a>
+        </div>
+      </div>`;
+    })
+    .join('');
+}
+
+window.toggleSiteProto = (url) => {
+  const site = state.sites.find((s) => s.url === url);
+  if (!site) return;
+  site.protocol = site.protocol === 'https' ? 'http' : 'https';
+  site.ssl = site.protocol === 'https';
+  site.url = site.url.replace(/^https?:\/\//, `${site.protocol}://`);
+  renderSites();
+  renderOverviewLists();
+  populateSiteSelect();
+};
+
+window.copyText = (txt) => {
+  navigator.clipboard?.writeText(txt);
+  toast(`Скопировано: ${txt}`);
+};
+
+function renderDocker() {
+  const q = $('#dockerSearch').value.trim().toLowerCase();
+  const filtered = state.containers.filter((c) => {
+    if (state.dockerState === 'running' && c.state !== 'running') return false;
+    if (state.dockerState === 'stopped' && c.state === 'running') return false;
+    if (!q) return true;
+    return (
+      c.name.toLowerCase().includes(q) ||
+      c.image.toLowerCase().includes(q) ||
+      (c.composeProject || '').toLowerCase().includes(q)
+    );
+  });
+
+  const tbody = $('#dockerTableBody');
+  if (filtered.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">Контейнеры не найдены</td></tr>';
+  } else {
+    tbody.innerHTML = filtered
+      .map((c) => {
+        const isUp = c.state === 'running';
+        const portsShort = c.ports ? c.ports.split(',').slice(0, 2).join(', ') : '—';
+        return `
+        <tr>
+          <td>
+            <div class="c-name">${escapeHtml(c.name)}</div>
+            <div class="c-sub mono">${escapeHtml(c.shortId)}${c.composeProject ? ` · ${escapeHtml(c.composeProject)}` : ''}</div>
+          </td>
+          <td class="mono">${escapeHtml(c.image)}</td>
+          <td>
+            <span class="badge ${isUp ? 'badge-ok' : 'badge-bad'}">${escapeHtml(c.state)}</span>
+            <div class="c-sub">${escapeHtml(c.status)}</div>
+          </td>
+          <td class="mono" style="max-width:200px;word-break:break-word">${escapeHtml(portsShort)}</td>
+          <td class="mono">
+            <div>${escapeHtml(c.cpu)}</div>
+            <div class="c-sub">${escapeHtml(c.mem)}</div>
+          </td>
+          <td>
+            <div class="row-actions">
+              ${
+                isUp
+                  ? `<button class="btn btn-ghost btn-sm" onclick="dockerAction('${c.id}','stop')">Стоп</button>
+                     <button class="btn btn-secondary btn-sm" onclick="dockerAction('${c.id}','restart')">Рестарт</button>`
+                  : `<button class="btn btn-primary btn-sm" onclick="dockerAction('${c.id}','start')">Старт</button>`
+              }
+              <button class="btn btn-ghost btn-sm" onclick="openLogs('${c.id}','${escapeHtml(c.name)}')">Логи</button>
+              ${isUp ? `<button class="btn btn-ghost btn-sm" onclick="openContainerShell('${escapeHtml(c.name)}')">Shell</button>` : ''}
+              <button class="btn btn-danger btn-sm" onclick="dockerAction('${c.id}','rm','${escapeHtml(c.name)}')">Удалить</button>
+            </div>
+          </td>
+        </tr>`;
+      })
+      .join('');
+  }
+
+  $('#imagesTableBody').innerHTML =
+    state.images.length === 0
+      ? '<tr><td colspan="5" class="empty-cell">Образы не найдены</td></tr>'
+      : state.images
+          .map(
+            (img) => `
+          <tr>
+            <td class="mono">${escapeHtml(img.repository)}</td>
+            <td><span class="badge">${escapeHtml(img.tag)}</span></td>
+            <td class="mono">${escapeHtml(img.id)}</td>
+            <td class="mono">${escapeHtml(img.size)}</td>
+            <td>${escapeHtml(img.created)}</td>
+          </tr>`
+          )
+          .join('');
+
+  renderComposeStacks();
+}
+
+function renderComposeStacks() {
+  const stacksMap = new Map();
+  for (const c of state.containers) {
+    if (!c.composeProject) continue;
+    if (!stacksMap.has(c.composeProject)) {
+      stacksMap.set(c.composeProject, {
+        project: c.composeProject,
+        workDir: c.composeWorkDir || '',
+        containers: [],
+      });
+    }
+    const st = stacksMap.get(c.composeProject);
+    if (!st.workDir && c.composeWorkDir) st.workDir = c.composeWorkDir;
+    st.containers.push(c);
+  }
+  const stacks = [...stacksMap.values()];
+  const tbody = $('#composeTableBody');
+  if (stacks.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="4" class="empty-cell">Compose-стеки не обнаружены</td></tr>';
+    return;
+  }
+  tbody.innerHTML = stacks
+    .map((st) => {
+      const running = st.containers.filter((c) => c.state === 'running').length;
+      return `
+      <tr>
+        <td>
+          <div class="c-name">${escapeHtml(st.project)}</div>
+          <div class="c-sub mono">${running} / ${st.containers.length} запущено</div>
+        </td>
+        <td class="mono">${escapeHtml(st.workDir || '—')}</td>
+        <td class="mono">${st.containers.map((c) => escapeHtml(c.composeService || c.name)).join(', ')}</td>
+        <td>
+          <div class="row-actions">
+            <button class="btn btn-primary btn-sm" onclick="composeAction('${escapeHtml(st.project)}','${escapeHtml(st.workDir)}','up')">Up</button>
+            <button class="btn btn-secondary btn-sm" onclick="composeAction('${escapeHtml(st.project)}','${escapeHtml(st.workDir)}','restart')">Рестарт</button>
+            <button class="btn btn-secondary btn-sm" onclick="composeAction('${escapeHtml(st.project)}','${escapeHtml(st.workDir)}','pull')">Pull & Update</button>
+            <button class="btn btn-danger btn-sm" onclick="composeAction('${escapeHtml(st.project)}','${escapeHtml(st.workDir)}','down')">Down</button>
+          </div>
+        </td>
+      </tr>`;
+    })
+    .join('');
+}
+
+window.composeAction = async (project, workDir, action) => {
+  if (!workDir) return toast('Неизвестна папка Compose-проекта', 'err');
+  toast(`Выполняется compose ${action} для ${project}...`);
+  try {
+    await api(`/api/docker/compose/${action}`, {
+      method: 'POST',
+      body: JSON.stringify({ project, workDir }),
+    });
+    toast(`Compose ${project}: ${action} выполнено`);
+    await refreshAll();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+};
+
+// --- Docker Actions ---
+window.dockerAction = async (id, action, name = '') => {
+  if (state.demoMode) {
+    toast(`Демо-режим: действие "${action}" недоступно`, 'err');
+    return;
+  }
+  if (action === 'rm' && !confirm(`Удалить контейнер ${name || id}?`)) return;
+  try {
+    await api(`/api/docker/${encodeURIComponent(id)}/${action}`, { method: 'POST' });
+    toast(`Выполнено: ${action}`);
+    await refreshAll();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+};
+
+window.openLogs = async (id, name) => {
+  state.currentLogsId = id;
+  $('#logsTitle').textContent = `Логи: ${name}`;
+  $('#logsSub').textContent = id.slice(0, 12);
+  $('#logsDrawer').classList.remove('hidden');
+  await loadLogs();
+};
+
+async function loadLogs() {
+  if (state.demoMode) {
+    $('#logsContent').textContent = '[2026-11-28T21:55:01Z] Server listening on :80\n[2026-11-28T21:58:14Z] GET /api/health 200 OK 1.4ms';
+    return;
+  }
+  if (!state.currentLogsId) return;
+  $('#logsContent').textContent = 'Загрузка логов...';
+  try {
+    const res = await api(`/api/docker/${encodeURIComponent(state.currentLogsId)}/logs?tail=300`);
+    const out = $('#logsContent');
+    out.textContent = res.logs || '(логи пусты)';
+    out.scrollTop = out.scrollHeight;
+  } catch (err) {
+    $('#logsContent').textContent = `Ошибка: ${err.message}`;
+  }
+}
+
+function stopLogsStream() {
+  if (state.logsWs) {
+    try { state.logsWs.close(); } catch (_) {}
+    state.logsWs = null;
+  }
+  $('#btnStreamLogs').textContent = 'Live: ВЫКЛ';
+  $('#btnStreamLogs').classList.remove('btn-live-on');
+}
+
+$('#btnStreamLogs').addEventListener('click', () => {
+  if (state.logsWs) {
+    stopLogsStream();
+    return;
+  }
+  if (!state.connected || !state.currentLogsId) return toast('Нет подключения к серверу', 'err');
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const ws = new WebSocket(`${proto}://${location.host}/ws/logs?id=${encodeURIComponent(state.currentLogsId)}`);
+  state.logsWs = ws;
+  const out = $('#logsContent');
+  out.textContent = '';
+  $('#btnStreamLogs').textContent = 'Live: ВКЛ';
+  $('#btnStreamLogs').classList.add('btn-live-on');
+  ws.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'data') {
+        out.textContent += msg.data;
+        out.scrollTop = out.scrollHeight;
+      }
+    } catch (_) {}
+  };
+  ws.onclose = () => stopLogsStream();
+});
+
+$('#btnRefreshLogs').addEventListener('click', loadLogs);
+$('#btnCloseLogs').addEventListener('click', () => {
+  stopLogsStream();
+  $('#logsDrawer').classList.add('hidden');
+});
+
+window.openContainerShell = (name) => {
+  switchView('ssh');
+  createTerminalTab(`exec ${name}`, `docker exec -it ${name} sh || docker exec -it ${name} bash`);
+};
+
+// --- Sites Filters & Check ---
+$('#sitesSearch').addEventListener('input', renderSites);
+$('#sitesFilter').addEventListener('click', (e) => {
+  const pill = e.target.closest('.pill');
+  if (!pill) return;
+  $$('#sitesFilter .pill').forEach((p) => p.classList.remove('active'));
+  pill.classList.add('active');
+  state.sitesSource = pill.dataset.source;
+  renderSites();
+});
+
+$('#btnCheckSites').addEventListener('click', async () => {
+  if (state.demoMode) {
+    state.sites.forEach((s) => (state.siteChecks[s.port] = 200));
+    renderSites();
+    toast('Демо: все сайты ответили 200 OK');
+    return;
+  }
+  if (!state.connected) return toast('Сначала подключитесь к серверу', 'err');
+  try {
+    const ports = state.sites.map((s) => s.port);
+    const res = await api('/api/sites/check', {
+      method: 'POST',
+      body: JSON.stringify({ ports }),
+    });
+    state.siteChecks = res.results || {};
+    renderSites();
+    toast('Проверка доступности завершена');
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+});
+
+// --- Docker Filters ---
+$('#dockerSearch').addEventListener('input', renderDocker);
+$('#dockerStateFilter').addEventListener('click', (e) => {
+  const pill = e.target.closest('.pill');
+  if (!pill) return;
+  $$('#dockerStateFilter .pill').forEach((p) => p.classList.remove('active'));
+  pill.classList.add('active');
+  state.dockerState = pill.dataset.state;
+  renderDocker();
+});
+
+$('#dockerTabSwitch').addEventListener('click', (e) => {
+  const pill = e.target.closest('.pill');
+  if (!pill) return;
+  $$('#dockerTabSwitch .pill').forEach((p) => p.classList.remove('active'));
+  pill.classList.add('active');
+  state.dockerTab = pill.dataset.dtab;
+  $('#dockerContainersWrap').classList.toggle('hidden', state.dockerTab !== 'containers');
+  $('#dockerComposeWrap').classList.toggle('hidden', state.dockerTab !== 'compose');
+  $('#dockerImagesWrap').classList.toggle('hidden', state.dockerTab !== 'images');
+});
+
+$('#btnDockerPrune').addEventListener('click', async () => {
+  if (!state.connected) return toast('Сначала подключитесь к серверу', 'err');
+  if (!confirm('Удалить неиспользуемые контейнеры, сети и dangling-образы (docker system prune -f)?')) return;
+  try {
+    const res = await api('/api/docker/prune', { method: 'POST' });
+    toast('Очистка Docker завершена');
+    if (res.output) console.log(res.output);
+    await refreshAll();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+});
+
+// --- SSH Terminal (xterm.js + WebSocket) ---
+function createTerminalTab(title, initialCmd = '') {
+  const id = `term-${++state.termCounter}`;
+  const label = title || `SSH #${state.termCounter}`;
+
+  const pane = document.createElement('div');
+  pane.className = 'term-pane';
+  pane.id = id;
+  $('#terminalStage').appendChild(pane);
+
+  const term = new window.Terminal({
+    cursorBlink: true,
+    fontSize: 13.5,
+    fontFamily: "'JetBrains Mono', Consolas, monospace",
+    theme: {
+      background: '#0d0e11',
+      foreground: '#eceef2',
+      cursor: '#f59e0b',
+      selectionBackground: 'rgba(245, 158, 11, 0.25)',
+    },
+  });
+  const fitAddon = new window.FitAddon.FitAddon();
+  term.loadAddon(fitAddon);
+  term.open(pane);
+
+  const tabObj = { id, label, term, fitAddon, ws: null, pane };
+  state.termTabs.push(tabObj);
+  activateTerminalTab(id);
+
+  setTimeout(() => {
+    fitAddon.fit();
+    connectTerminalWs(tabObj, initialCmd);
+  }, 50);
+}
+
+function connectTerminalWs(tabObj, initialCmd = '') {
+  if (!state.connected) {
+    tabObj.term.writeln('\x1b[33mНет активного SSH-подключения.\x1b[0m Нажмите "Подключить SSH" вверху.');
+    return;
+  }
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const cols = tabObj.term.cols || 100;
+  const rows = tabObj.term.rows || 30;
+  const qs = new URLSearchParams({ cols, rows, cmd: initialCmd });
+  const ws = new WebSocket(`${proto}://${location.host}/ws/ssh?${qs.toString()}`);
+  tabObj.ws = ws;
+
+  ws.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'data') tabObj.term.write(msg.data);
+      else if (msg.type === 'error') tabObj.term.writeln(`\r\n\x1b[31m${msg.message}\x1b[0m`);
+      else if (msg.type === 'exit') tabObj.term.writeln('\r\n\x1b[90m[Сессия завершена]\x1b[0m');
+    } catch (_) {}
+  };
+
+  tabObj.term.onData((data) => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'input', data }));
+    }
+  });
+
+  tabObj.term.onResize(({ cols, rows }) => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+    }
+  });
+}
+
+function activateTerminalTab(id) {
+  state.activeTermId = id;
+  renderTermTabs();
+  state.termTabs.forEach((t) => {
+    t.pane.classList.toggle('active', t.id === id);
+    if (t.id === id) {
+      setTimeout(() => {
+        t.fitAddon.fit();
+        t.term.focus();
+      }, 30);
+    }
+  });
+}
+
+function closeTerminalTab(id) {
+  const idx = state.termTabs.findIndex((t) => t.id === id);
+  if (idx === -1) return;
+  const [tab] = state.termTabs.splice(idx, 1);
+  try { tab.ws?.close(); } catch (_) {}
+  tab.term.dispose();
+  tab.pane.remove();
+  if (state.activeTermId === id && state.termTabs.length > 0) {
+    activateTerminalTab(state.termTabs[state.termTabs.length - 1].id);
+  } else {
+    renderTermTabs();
+  }
+}
+
+function renderTermTabs() {
+  $('#termTabs').innerHTML = state.termTabs
+    .map(
+      (t) => `
+    <div class="term-tab ${t.id === state.activeTermId ? 'active' : ''}" data-tid="${t.id}">
+      <span class="mono">${escapeHtml(t.label)}</span>
+      <span class="term-tab-close" data-close="${t.id}">✕</span>
+    </div>`
+    )
+    .join('');
+}
+
+$('#termTabs').addEventListener('click', (e) => {
+  const closeId = e.target.dataset.close;
+  if (closeId) return closeTerminalTab(closeId);
+  const tab = e.target.closest('.term-tab');
+  if (tab) activateTerminalTab(tab.dataset.tid);
+});
+
+$('#btnNewTermTab').addEventListener('click', () => createTerminalTab());
+
+$$('.quick-cmds .btn-chip').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const active = state.termTabs.find((t) => t.id === state.activeTermId);
+    if (!active || !active.ws || active.ws.readyState !== WebSocket.OPEN) {
+      return toast('Терминал не подключен', 'err');
+    }
+    active.ws.send(JSON.stringify({ type: 'input', data: btn.dataset.cmd + '\n' }));
+    active.term.focus();
+  });
+});
+
+window.addEventListener('resize', () => {
+  const active = state.termTabs.find((t) => t.id === state.activeTermId);
+  if (active) active.fitAddon.fit();
+});
+
+// --- Modal & Topbar Controls ---
+$('#btnConnectModal').addEventListener('click', () => {
+  $('#connectError').classList.add('hidden');
+  $('#connectModal').classList.remove('hidden');
+});
+$('#btnCloseModal').addEventListener('click', () => $('#connectModal').classList.add('hidden'));
+
+$('#connectForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const errBox = $('#connectError');
+  errBox.classList.add('hidden');
+  const btn = $('#btnDoConnect');
+  btn.disabled = true;
+  btn.textContent = 'Подключение...';
+  try {
+    const res = await api('/api/connect', {
+      method: 'POST',
+      body: JSON.stringify({
+        host: $('#inpHost').value.trim(),
+        port: Number($('#inpPort').value) || 22,
+        username: $('#inpUser').value.trim(),
+        password: $('#inpPass').value,
+      }),
+    });
+    state.connected = res.connected;
+    state.demoMode = false;
+    state.host = res.host;
+    state.port = res.port;
+    state.username = res.username;
+    $('#connectModal').classList.add('hidden');
+    updateConnectionUI();
+    toast(`Подключено к ${state.username}@${state.host}`);
+    startLivePolling();
+    await refreshAll();
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.classList.remove('hidden');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Подключиться';
+  }
+});
+
+$('#btnDisconnect').addEventListener('click', async () => {
+  await api('/api/disconnect', { method: 'POST' });
+  state.connected = false;
+  stopLivePolling();
+  updateConnectionUI();
+  $('#connectModal').classList.add('hidden');
+  toast('SSH отключен');
+});
+
+$('#btnInstallSshKey').addEventListener('click', async () => {
+  const errBox = $('#connectError');
+  errBox.classList.add('hidden');
+  const btn = $('#btnInstallSshKey');
+  btn.disabled = true;
+  btn.textContent = 'Установка...';
+  try {
+    const res = await api('/api/setup-ssh-key', {
+      method: 'POST',
+      body: JSON.stringify({
+        host: $('#inpHost').value.trim(),
+        port: Number($('#inpPort').value) || 22,
+        username: $('#inpUser').value.trim(),
+        password: $('#inpPass').value,
+      }),
+    });
+    state.connected = res.connected;
+    state.availableKeys = res.availableKeys || [];
+    $('#keyHint').textContent = `Ключ установлен! Найдены: ${state.availableKeys.join(', ')}`;
+    $('#connectModal').classList.add('hidden');
+    updateConnectionUI();
+    toast('SSH-ключ установлен! Теперь вход автоматический');
+    startLivePolling();
+    await refreshAll();
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.classList.remove('hidden');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Установить ключ';
+  }
+});
+
+// --- SFTP File Manager ---
+function formatBytes(b) {
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function loadSftpDir(dirPath) {
+  if (!state.connected) return;
+  try {
+    const res = await api(`/api/sftp/list?path=${encodeURIComponent(dirPath || '')}`);
+    state.sftpPath = res.path;
+    state.sftpItems = res.items || [];
+    $('#sftpPathInput').value = state.sftpPath;
+    renderSftp();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+function renderSftp() {
+  const tbody = $('#sftpTableBody');
+  if (state.sftpItems.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="4" class="empty-cell">Папка пуста</td></tr>';
+    return;
+  }
+  tbody.innerHTML = state.sftpItems
+    .map((item) => {
+      const fullPath = (state.sftpPath === '/' ? '' : state.sftpPath) + '/' + item.name;
+      const isDir = item.type === 'dir';
+      return `
+      <tr>
+        <td class="mono">
+          ${
+            isDir
+              ? `<button class="btn-link mono" onclick="loadSftpDir('${escapeHtml(fullPath)}')">📁 ${escapeHtml(item.name)}</button>`
+              : `<span>📄 ${escapeHtml(item.name)}</span>`
+          }
+        </td>
+        <td><span class="badge">${item.type}</span></td>
+        <td class="mono">${isDir ? '—' : formatBytes(item.size)}</td>
+        <td>
+          <div class="row-actions">
+            ${
+              !isDir
+                ? `<button class="btn btn-secondary btn-sm" onclick="openSftpFile('${escapeHtml(fullPath)}')">Редактор</button>
+                   <a class="btn btn-ghost btn-sm" href="/api/sftp/download?path=${encodeURIComponent(fullPath)}">Скачать</a>`
+                : ''
+            }
+            <button class="btn btn-danger btn-sm" onclick="deleteSftpItem('${escapeHtml(fullPath)}','${item.type}','${escapeHtml(item.name)}')">Удалить</button>
+          </div>
+        </td>
+      </tr>`;
+    })
+    .join('');
+}
+
+window.loadSftpDir = loadSftpDir;
+
+window.openSftpFile = async (filePath) => {
+  try {
+    const res = await api(`/api/sftp/read?path=${encodeURIComponent(filePath)}`);
+    state.editingFilePath = res.path;
+    $('#editorTitle').textContent = res.path.split('/').pop();
+    $('#editorPath').textContent = res.path;
+    $('#editorContent').value = res.content;
+    $('#editorDrawer').classList.remove('hidden');
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+};
+
+window.deleteSftpItem = async (targetPath, type, name) => {
+  if (!confirm(`Удалить ${type === 'dir' ? 'папку' : 'файл'} "${name}"?`)) return;
+  try {
+    await api('/api/sftp/delete', {
+      method: 'POST',
+      body: JSON.stringify({ path: targetPath, type }),
+    });
+    toast('Удалено');
+    await loadSftpDir(state.sftpPath);
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+};
+
+$('#btnSaveFile').addEventListener('click', async () => {
+  if (!state.editingFilePath) return;
+  try {
+    await api('/api/sftp/write', {
+      method: 'POST',
+      body: JSON.stringify({ path: state.editingFilePath, content: $('#editorContent').value }),
+    });
+    toast('Файл сохранён');
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+});
+
+$('#btnCloseEditor').addEventListener('click', () => $('#editorDrawer').classList.add('hidden'));
+$('#btnSftpGo').addEventListener('click', () => loadSftpDir($('#sftpPathInput').value.trim()));
+$('#btnSftpRefresh').addEventListener('click', () => loadSftpDir(state.sftpPath));
+$('#btnSftpUp').addEventListener('click', () => {
+  const parts = state.sftpPath.split('/').filter(Boolean);
+  parts.pop();
+  loadSftpDir('/' + parts.join('/'));
+});
+$('#btnSftpNewFolder').addEventListener('click', async () => {
+  const name = prompt('Имя новой папки:');
+  if (!name) return;
+  const newPath = (state.sftpPath === '/' ? '' : state.sftpPath) + '/' + name.trim();
+  try {
+    await api('/api/sftp/mkdir', { method: 'POST', body: JSON.stringify({ path: newPath }) });
+    toast('Папка создана');
+    await loadSftpDir(state.sftpPath);
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+});
+$$('.sftp-bm').forEach((btn) => btn.addEventListener('click', () => loadSftpDir(btn.dataset.path)));
+
+// --- Systemd Services ---
+async function loadServices() {
+  if (!state.connected) return;
+  try {
+    const res = await api('/api/services');
+    state.services = res.services || [];
+    renderServices();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+function renderServices() {
+  const q = $('#servicesSearch').value.trim().toLowerCase();
+  const filtered = state.services.filter((s) => {
+    if (state.servicesFilter === 'active' && s.active !== 'active') return false;
+    if (state.servicesFilter === 'failed' && s.active !== 'failed') return false;
+    if (!q) return true;
+    return s.unit.toLowerCase().includes(q) || s.description.toLowerCase().includes(q);
+  });
+
+  const tbody = $('#servicesTableBody');
+  if (filtered.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="4" class="empty-cell">Службы не найдены</td></tr>';
+    return;
+  }
+  tbody.innerHTML = filtered
+    .map((s) => {
+      const isOk = s.active === 'active';
+      const isFail = s.active === 'failed';
+      return `
+      <tr>
+        <td class="mono c-name">${escapeHtml(s.unit)}</td>
+        <td><span class="badge ${isOk ? 'badge-ok' : isFail ? 'badge-bad' : ''}">${escapeHtml(s.active)} (${escapeHtml(s.sub)})</span></td>
+        <td>${escapeHtml(s.description)}</td>
+        <td>
+          <div class="row-actions">
+            ${
+              isOk
+                ? `<button class="btn btn-secondary btn-sm" onclick="serviceAction('${escapeHtml(s.unit)}','restart')">Рестарт</button>
+                   <button class="btn btn-ghost btn-sm" onclick="serviceAction('${escapeHtml(s.unit)}','stop')">Стоп</button>`
+                : `<button class="btn btn-primary btn-sm" onclick="serviceAction('${escapeHtml(s.unit)}','start')">Старт</button>`
+            }
+          </div>
+        </td>
+      </tr>`;
+    })
+    .join('');
+}
+
+window.serviceAction = async (name, action) => {
+  try {
+    await api(`/api/services/${encodeURIComponent(name)}/${action}`, { method: 'POST' });
+    toast(`Служба ${name}: ${action}`);
+    await loadServices();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+};
+
+$('#servicesSearch').addEventListener('input', renderServices);
+$('#btnServicesRefresh').addEventListener('click', loadServices);
+$('#servicesFilter').addEventListener('click', (e) => {
+  const pill = e.target.closest('.pill');
+  if (!pill) return;
+  $$('#servicesFilter .pill').forEach((p) => p.classList.remove('active'));
+  pill.classList.add('active');
+  state.servicesFilter = pill.dataset.sfilter;
+  renderServices();
+});
+
+$('#btnAlertBadge').addEventListener('click', () => {
+  toast($('#btnAlertBadge').title || 'Нет предупреждений', 'err');
+});
+
+$('#btnDemo').addEventListener('click', () => {
+  state.demoMode = !state.demoMode;
+  updateConnectionUI();
+  if (state.demoMode) {
+    startLivePolling();
+    refreshAll();
+    toast('Включён демо-режим');
+  } else {
+    stopLivePolling();
+  }
+});
+
+$('#btnLiveToggle').addEventListener('click', () => {
+  state.livePolling = !state.livePolling;
+  updateLiveButton();
+  if (state.livePolling && (state.connected || state.demoMode)) {
+    startLivePolling();
+  }
+});
+
+$('#btnRefresh').addEventListener('click', refreshAll);
+
+// --- Passwords Vault ---
+function populateSiteSelect() {
+  const sel = $('#passSiteSelect');
+  const current = sel.value;
+  const opts = state.sites.map(
+    (s) => `<option value="${escapeHtml(s.url)}" data-name="${escapeHtml(s.name)}">${escapeHtml(s.name)} (${escapeHtml(s.url)})</option>`
+  );
+  opts.push('<option value="__custom__">Другой сайт / указать вручную...</option>');
+  sel.innerHTML = opts.join('');
+  if (current && [...sel.options].some((o) => o.value === current)) {
+    sel.value = current;
+  }
+  $('#passCustomSiteWrap').classList.toggle('hidden', sel.value !== '__custom__');
+}
+
+$('#passSiteSelect').addEventListener('change', (e) => {
+  $('#passCustomSiteWrap').classList.toggle('hidden', e.target.value !== '__custom__');
+});
+
+$('#btnGenPass').addEventListener('click', () => {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%&*_-';
+  const arr = new Uint32Array(16);
+  crypto.getRandomValues(arr);
+  $('#passPassword').value = [...arr].map((n) => chars[n % chars.length]).join('');
+});
+
+async function fetchPasswords() {
+  try {
+    const res = await api('/api/passwords');
+    state.passwords = res.items || [];
+    renderPasswords();
+  } catch (_) {}
+}
+
+function renderPasswords() {
+  $('#navPassCount').textContent = state.passwords.length;
+  const q = $('#passSearch').value.trim().toLowerCase();
+  const filtered = state.passwords.filter((p) => {
+    if (!q) return true;
+    return (
+      p.siteName.toLowerCase().includes(q) ||
+      p.siteUrl.toLowerCase().includes(q) ||
+      p.username.toLowerCase().includes(q) ||
+      (p.note || '').toLowerCase().includes(q)
+    );
+  });
+
+  const tbody = $('#passTableBody');
+  if (filtered.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="5" class="empty-cell">Сохранённых паролей не найдено</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = filtered
+    .map((p) => {
+      const shown = state.revealedPasswords.has(p.id);
+      return `
+      <tr>
+        <td>
+          <div class="c-name">${escapeHtml(p.siteName)}</div>
+          ${p.siteUrl ? `<a class="site-url mono" href="${escapeHtml(p.siteUrl)}" target="_blank" rel="noopener">${escapeHtml(p.siteUrl)}</a>` : ''}
+        </td>
+        <td class="mono">
+          <span>${escapeHtml(p.username)}</span>
+          <button class="btn btn-ghost btn-sm" style="margin-left:6px" onclick="copyText('${escapeHtml(p.username)}')">Копировать</button>
+        </td>
+        <td class="mono">
+          <span>${shown ? escapeHtml(p.password) : '••••••••••••'}</span>
+          <button class="btn btn-ghost btn-sm" style="margin-left:6px" onclick="toggleRevealPass('${p.id}')">${shown ? 'Скрыть' : 'Показать'}</button>
+          <button class="btn btn-ghost btn-sm" onclick="copyText('${escapeHtml(p.password)}')">Копировать</button>
+        </td>
+        <td>${escapeHtml(p.note || '—')}</td>
+        <td>
+          <div class="row-actions">
+            <button class="btn btn-danger btn-sm" onclick="deletePassword('${p.id}')">Удалить</button>
+          </div>
+        </td>
+      </tr>`;
+    })
+    .join('');
+}
+
+window.toggleRevealPass = (id) => {
+  if (state.revealedPasswords.has(id)) state.revealedPasswords.delete(id);
+  else state.revealedPasswords.add(id);
+  renderPasswords();
+};
+
+window.deletePassword = async (id) => {
+  if (!confirm('Удалить эту запись пароля?')) return;
+  try {
+    await api(`/api/passwords/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    state.passwords = state.passwords.filter((p) => p.id !== id);
+    renderPasswords();
+    toast('Запись удалена');
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+};
+
+$('#passSearch').addEventListener('input', renderPasswords);
+
+$('#btnExportPass').addEventListener('click', () => {
+  const blob = new Blob([JSON.stringify(state.passwords, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `terminator-passwords-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+  toast('Пароли экспортированы в JSON');
+});
+
+$('#btnImportPass').addEventListener('click', () => $('#inpImportPass').click());
+
+$('#inpImportPass').addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const items = Array.isArray(parsed) ? parsed : parsed.items;
+    const res = await api('/api/passwords/import', {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    });
+    state.passwords = res.items || [];
+    renderPasswords();
+    toast(`Импортировано записей: ${res.added} (всего ${res.total})`);
+  } catch (err) {
+    toast(`Ошибка импорта: ${err.message}`, 'err');
+  }
+});
+
+$('#passForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const sel = $('#passSiteSelect');
+  let siteName = '';
+  let siteUrl = '';
+  if (sel.value === '__custom__') {
+    const val = $('#passCustomSite').value.trim();
+    if (!val) return toast('Укажите название или URL сайта', 'err');
+    siteName = val.replace(/^https?:\/\//, '');
+    siteUrl = /^https?:\/\//.test(val) ? val : '';
+  } else {
+    const opt = sel.options[sel.selectedIndex];
+    siteUrl = sel.value;
+    siteName = opt?.dataset?.name || siteUrl;
+  }
+
+  try {
+    const res = await api('/api/passwords', {
+      method: 'POST',
+      body: JSON.stringify({
+        siteName,
+        siteUrl,
+        username: $('#passUsername').value.trim(),
+        password: $('#passPassword').value,
+        note: $('#passNote').value.trim(),
+      }),
+    });
+    state.passwords.unshift(res.item);
+    $('#passUsername').value = '';
+    $('#passPassword').value = '';
+    $('#passNote').value = '';
+    renderPasswords();
+    toast('Пароль сохранён');
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+});
+
+// Init
+populateSiteSelect();
+updateLiveButton();
+fetchStatus();

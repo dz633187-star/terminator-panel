@@ -1,0 +1,554 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Terminator — Панель управления сервером</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/vendor/xterm/css/xterm.css" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Instrument Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="server-badge">
+          <span class="led" id="connLed"></span>
+          <span class="mono server-target" id="serverTargetLabel">terminator@192.168.1.25</span>
+        </div>
+        <span class="conn-state" id="connStateText">Не подключено</span>
+      </div>
+
+      <div class="topbar-telemetry" id="topTelemetry">
+        <div class="tele-chip">
+          <span class="tele-label">CPU</span>
+          <span class="mono tele-val" id="topCpu">—</span>
+        </div>
+        <div class="tele-chip">
+          <span class="tele-label">RAM</span>
+          <span class="mono tele-val" id="topRam">—</span>
+        </div>
+        <div class="tele-chip">
+          <span class="tele-label">Диск</span>
+          <span class="mono tele-val" id="topDisk">—</span>
+        </div>
+        <div class="tele-chip">
+          <span class="tele-label">GPU</span>
+          <span class="mono tele-val" id="topGpu">—</span>
+        </div>
+        <div class="tele-chip hide-sm">
+          <span class="tele-label">Сеть</span>
+          <span class="mono tele-val" id="topNet">—</span>
+        </div>
+        <div class="tele-chip hide-sm">
+          <span class="tele-label">Аптайм</span>
+          <span class="mono tele-val" id="topUptime">—</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button class="btn btn-danger btn-sm hidden" id="btnAlertBadge" title="Нажмите, чтобы посмотреть детали">⚠ 0</button>
+        <button class="btn btn-ghost" id="btnLiveToggle" title="Автообновление телеметрии каждые 2 сек">Live: ВКЛ</button>
+        <button class="btn btn-ghost" id="btnDemo" title="Показать интерфейс с тестовыми данными">Демо</button>
+        <button class="btn btn-ghost" id="btnRefresh" title="Обновить данные">Обновить</button>
+        <button class="btn btn-primary" id="btnConnectModal">Подключить SSH</button>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <!-- Left Navigation Rail -->
+      <aside class="nav-rail">
+        <nav class="nav-list">
+          <button class="nav-item active" data-view="overview">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+            <span>Обзор</span>
+          </button>
+          <button class="nav-item" data-view="sites">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+            <span>Сайты</span>
+            <span class="nav-count mono" id="navSitesCount">0</span>
+          </button>
+          <button class="nav-item" data-view="docker">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="M3.3 7l8.7 5 8.7-5M12 22V12"/></svg>
+            <span>Docker</span>
+            <span class="nav-count mono" id="navDockerCount">0</span>
+          </button>
+          <button class="nav-item" data-view="passwords">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            <span>Пароли</span>
+            <span class="nav-count mono" id="navPassCount">0</span>
+          </button>
+          <button class="nav-item" data-view="files">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+            <span>Файлы</span>
+          </button>
+          <button class="nav-item" data-view="services">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span>Сервисы</span>
+          </button>
+          <button class="nav-item" data-view="ssh">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            <span>SSH Терминал</span>
+          </button>
+        </nav>
+
+        <div class="rail-footer">
+          <div class="rail-meta">
+            <div class="meta-row"><span>ОС</span><span class="mono" id="railOs">—</span></div>
+            <div class="meta-row"><span>Ядро</span><span class="mono" id="railKernel">—</span></div>
+            <div class="meta-row"><span>Load</span><span class="mono" id="railLoad">—</span></div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Content Area -->
+      <main class="content">
+        <!-- View: Overview -->
+        <section class="view active" id="view-overview">
+          <div class="view-header">
+            <div>
+              <h1>Состояние сервера</h1>
+              <p class="subtitle">Телеметрия, запущенные сайты и контейнеры на <span class="mono">192.168.1.25</span></p>
+            </div>
+            <button class="btn btn-secondary" id="btnQuickSsh">Открыть SSH консоль</button>
+          </div>
+
+          <div class="metrics-grid">
+            <div class="panel metric-panel">
+              <div class="metric-head">
+                <span class="metric-title">Процессор</span>
+                <span class="mono metric-big" id="ovCpuVal">0%</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" id="ovCpuBar" style="width:0%"></div></div>
+              <svg class="sparkline" id="sparkCpu" viewBox="0 0 200 32" preserveAspectRatio="none"></svg>
+              <div class="metric-sub mono" id="ovCpuSub">— ядер</div>
+            </div>
+
+            <div class="panel metric-panel">
+              <div class="metric-head">
+                <span class="metric-title">Оперативная память</span>
+                <span class="mono metric-big" id="ovRamVal">0%</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" id="ovRamBar" style="width:0%"></div></div>
+              <svg class="sparkline" id="sparkRam" viewBox="0 0 200 32" preserveAspectRatio="none"></svg>
+              <div class="metric-sub mono" id="ovRamSub">0 / 0 МБ</div>
+            </div>
+
+            <div class="panel metric-panel">
+              <div class="metric-head">
+                <span class="metric-title">Диск (/)</span>
+                <span class="mono metric-big" id="ovDiskVal">0%</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" id="ovDiskBar" style="width:0%"></div></div>
+              <div class="metric-sub mono" id="ovDiskSub">0 / 0 ГБ</div>
+            </div>
+
+            <div class="panel metric-panel">
+              <div class="metric-head">
+                <span class="metric-title">Видеокарта (GPU)</span>
+                <span class="mono metric-big" id="ovGpuVal">—</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" id="ovGpuBar" style="width:0%"></div></div>
+              <svg class="sparkline" id="sparkGpu" viewBox="0 0 200 32" preserveAspectRatio="none"></svg>
+              <div class="metric-sub mono" id="ovGpuSub">Не обнаружена</div>
+            </div>
+
+            <div class="panel metric-panel">
+              <div class="metric-head">
+                <span class="metric-title">Сеть (RX / TX)</span>
+                <span class="mono metric-big" id="ovNetVal">0 КБ/с</span>
+              </div>
+              <svg class="sparkline" id="sparkNet" viewBox="0 0 200 32" preserveAspectRatio="none"></svg>
+              <div class="metric-sub mono" id="ovNetSub">↓ 0 КБ/с · ↑ 0 КБ/с</div>
+            </div>
+
+            <div class="panel metric-panel">
+              <div class="metric-head">
+                <span class="metric-title">Docker & Сайты</span>
+                <span class="mono metric-big" id="ovSummaryVal">0 / 0</span>
+              </div>
+              <div class="metric-split">
+                <div><span class="dot dot-ok"></span> <span class="mono" id="ovRunCount">0</span> запущено</div>
+                <div><span class="dot dot-muted"></span> <span class="mono" id="ovSiteCount">0</span> сайтов</div>
+              </div>
+              <div class="metric-sub mono" id="ovDockerVer">Docker: —</div>
+            </div>
+          </div>
+
+          <div class="overview-columns">
+            <div class="panel">
+              <div class="panel-header">
+                <h2>Быстрый доступ к сайтам</h2>
+                <button class="btn-link" data-jump="sites">Все сайты</button>
+              </div>
+              <div class="compact-list" id="ovSitesList">
+                <div class="empty-inline">Подключитесь к серверу или включите Демо-режим</div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <h2>Контейнеры Docker</h2>
+                <button class="btn-link" data-jump="docker">Управление</button>
+              </div>
+              <div class="compact-list" id="ovDockerList">
+                <div class="empty-inline">Подключитесь к серверу или включите Демо-режим</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- View: Sites -->
+        <section class="view" id="view-sites">
+          <div class="view-header">
+            <div>
+              <h1>Сайты и веб-сервисы</h1>
+              <p class="subtitle">Автоматический поиск по конфигам Nginx, Caddy, меткам Traefik, портам Docker и слушающим сокетам</p>
+            </div>
+            <button class="btn btn-secondary" id="btnCheckSites">Проверить доступность</button>
+          </div>
+
+          <div class="toolbar">
+            <input type="search" class="input search-input" id="sitesSearch" placeholder="Поиск по домену, порту или сервису..." />
+            <div class="filter-pills" id="sitesFilter">
+              <button class="pill active" data-source="all">Все</button>
+              <button class="pill" data-source="nginx">Nginx</button>
+              <button class="pill" data-source="caddy">Caddy</button>
+              <button class="pill" data-source="traefik">Traefik</button>
+              <button class="pill" data-source="docker">Docker</button>
+              <button class="pill" data-source="port">Порты</button>
+            </div>
+          </div>
+
+          <div class="sites-grid" id="sitesGrid">
+            <div class="panel empty-state">Нет данных. Подключитесь по SSH или включите Демо-режим.</div>
+          </div>
+        </section>
+
+        <!-- View: Docker -->
+        <section class="view" id="view-docker">
+          <div class="view-header">
+            <div>
+              <h1>Управление Docker</h1>
+              <p class="subtitle">Контейнеры, статус, потребление ресурсов, логи и быстрый вход в shell</p>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <button class="btn btn-secondary btn-sm" id="btnDockerPrune">Очистить кэш</button>
+              <div class="filter-pills" id="dockerTabSwitch">
+                <button class="pill active" data-dtab="containers">Контейнеры</button>
+                <button class="pill" data-dtab="compose">Стеки</button>
+                <button class="pill" data-dtab="images">Образы</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="toolbar">
+            <input type="search" class="input search-input" id="dockerSearch" placeholder="Поиск по имени, образу или compose-проекту..." />
+            <div class="filter-pills" id="dockerStateFilter">
+              <button class="pill active" data-state="all">Все</button>
+              <button class="pill" data-state="running">Запущены</button>
+              <button class="pill" data-state="stopped">Остановлены</button>
+            </div>
+          </div>
+
+          <div class="panel table-wrap" id="dockerContainersWrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Контейнер</th>
+                  <th>Образ</th>
+                  <th>Статус</th>
+                  <th>Порты</th>
+                  <th>CPU / RAM</th>
+                  <th class="th-actions">Действия</th>
+                </tr>
+              </thead>
+              <tbody id="dockerTableBody">
+                <tr><td colspan="6" class="empty-cell">Подключитесь к серверу или включите Демо-режим</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="panel table-wrap hidden" id="dockerComposeWrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Стек (Compose)</th>
+                  <th>Папка</th>
+                  <th>Контейнеры</th>
+                  <th class="th-actions">Управление стеком</th>
+                </tr>
+              </thead>
+              <tbody id="composeTableBody"></tbody>
+            </table>
+          </div>
+
+          <div class="panel table-wrap hidden" id="dockerImagesWrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Репозиторий</th>
+                  <th>Тег</th>
+                  <th>ID</th>
+                  <th>Размер</th>
+                  <th>Создан</th>
+                </tr>
+              </thead>
+              <tbody id="imagesTableBody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- View: Passwords -->
+        <section class="view" id="view-passwords">
+          <div class="view-header">
+            <div>
+              <h1>Пароли и доступы</h1>
+              <p class="subtitle">Локальное хранилище логинов и паролей для сайтов сервера</p>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center">
+              <button class="btn btn-secondary btn-sm" id="btnExportPass">Экспорт JSON</button>
+              <button class="btn btn-secondary btn-sm" id="btnImportPass">Импорт JSON</button>
+              <input type="file" id="inpImportPass" accept=".json,application/json" class="hidden" />
+            </div>
+          </div>
+
+          <div class="panel pass-form-panel">
+            <form id="passForm" class="pass-form">
+              <label class="field">
+                <span>Сайт</span>
+                <select class="input" id="passSiteSelect"></select>
+              </label>
+              <label class="field hidden" id="passCustomSiteWrap">
+                <span>Свой сайт / адрес</span>
+                <input type="text" class="input" id="passCustomSite" placeholder="например, https://192.168.1.25:9443" />
+              </label>
+              <label class="field">
+                <span>Логин / Пользователь</span>
+                <input type="text" class="input mono" id="passUsername" placeholder="admin" required />
+              </label>
+              <label class="field">
+                <span>Пароль</span>
+                <div class="input-group">
+                  <input type="text" class="input mono" id="passPassword" placeholder="Пароль" required />
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnGenPass">Сгенерировать</button>
+                </div>
+              </label>
+              <label class="field">
+                <span>Заметка</span>
+                <input type="text" class="input" id="passNote" placeholder="Роль или комментарий" />
+              </label>
+              <div class="pass-submit">
+                <button type="submit" class="btn btn-primary">Сохранить</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="toolbar">
+            <input type="search" class="input search-input" id="passSearch" placeholder="Поиск по сайту, логину или заметке..." />
+          </div>
+
+          <div class="panel table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Сайт</th>
+                  <th>Логин</th>
+                  <th>Пароль</th>
+                  <th>Заметка</th>
+                  <th class="th-actions">Действия</th>
+                </tr>
+              </thead>
+              <tbody id="passTableBody">
+                <tr><td colspan="5" class="empty-cell">Сохранённых паролей пока нет</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- View: Files (SFTP) -->
+        <section class="view" id="view-files">
+          <div class="view-header">
+            <div>
+              <h1>Файловый менеджер (SFTP)</h1>
+              <p class="subtitle">Просмотр, скачивание и редактирование конфигов на сервере</p>
+            </div>
+            <div style="display:flex;gap:8px">
+              <button class="btn btn-secondary btn-sm" id="btnSftpNewFolder">+ Папка</button>
+              <button class="btn btn-secondary btn-sm" id="btnSftpRefresh">Обновить</button>
+            </div>
+          </div>
+
+          <div class="toolbar">
+            <div class="input-group" style="flex:1;min-width:260px">
+              <button class="btn btn-ghost btn-sm" id="btnSftpUp">↑ Вверх</button>
+              <input type="text" class="input mono" id="sftpPathInput" value="/home/terminator" />
+              <button class="btn btn-secondary btn-sm" id="btnSftpGo">Перейти</button>
+            </div>
+            <div class="quick-cmds">
+              <button class="btn-chip mono sftp-bm" data-path="/home/terminator">~</button>
+              <button class="btn-chip mono sftp-bm" data-path="/etc/nginx">/etc/nginx</button>
+              <button class="btn-chip mono sftp-bm" data-path="/etc/caddy">/etc/caddy</button>
+              <button class="btn-chip mono sftp-bm" data-path="/opt">/opt</button>
+              <button class="btn-chip mono sftp-bm" data-path="/var/log">/var/log</button>
+            </div>
+          </div>
+
+          <div class="panel table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Имя</th>
+                  <th>Тип</th>
+                  <th>Размер</th>
+                  <th class="th-actions">Действия</th>
+                </tr>
+              </thead>
+              <tbody id="sftpTableBody">
+                <tr><td colspan="4" class="empty-cell">Подключитесь к серверу</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- View: Services (systemd) -->
+        <section class="view" id="view-services">
+          <div class="view-header">
+            <div>
+              <h1>Системные сервисы (systemd)</h1>
+              <p class="subtitle">Состояние и перезапуск служб Linux на сервере</p>
+            </div>
+            <button class="btn btn-secondary btn-sm" id="btnServicesRefresh">Обновить</button>
+          </div>
+
+          <div class="toolbar">
+            <input type="search" class="input search-input" id="servicesSearch" placeholder="Поиск службы (nginx, docker, ssh...)" />
+            <div class="filter-pills" id="servicesFilter">
+              <button class="pill active" data-sfilter="all">Все</button>
+              <button class="pill" data-sfilter="active">Активные</button>
+              <button class="pill" data-sfilter="failed">С ошибкой</button>
+            </div>
+          </div>
+
+          <div class="panel table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Служба</th>
+                  <th>Статус</th>
+                  <th>Описание</th>
+                  <th class="th-actions">Действия</th>
+                </tr>
+              </thead>
+              <tbody id="servicesTableBody">
+                <tr><td colspan="4" class="empty-cell">Подключитесь к серверу</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- View: SSH Terminal -->
+        <section class="view view-terminal" id="view-ssh">
+          <div class="terminal-bar">
+            <div class="term-tabs" id="termTabs"></div>
+            <div class="term-controls">
+              <div class="quick-cmds">
+                <button class="btn-chip mono" data-cmd="htop">htop</button>
+                <button class="btn-chip mono" data-cmd="docker ps">docker ps</button>
+                <button class="btn-chip mono" data-cmd="df -h">df -h</button>
+                <button class="btn-chip mono" data-cmd="free -h">free -h</button>
+                <button class="btn-chip mono" data-cmd="sudo nginx -t">nginx -t</button>
+              </div>
+              <button class="btn btn-secondary btn-sm" id="btnNewTermTab">+ Вкладка</button>
+            </div>
+          </div>
+          <div class="terminal-stage" id="terminalStage"></div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Logs Slide-Over Drawer -->
+  <div class="drawer-backdrop hidden" id="logsDrawer">
+    <div class="drawer">
+      <div class="drawer-head">
+        <div>
+          <h3 id="logsTitle">Логи контейнера</h3>
+          <span class="mono subtitle" id="logsSub"></span>
+        </div>
+        <div class="drawer-actions">
+          <button class="btn btn-ghost btn-sm" id="btnStreamLogs">Live: ВЫКЛ</button>
+          <button class="btn btn-secondary btn-sm" id="btnRefreshLogs">Обновить</button>
+          <button class="btn btn-ghost btn-sm" id="btnCloseLogs">Закрыть</button>
+        </div>
+      </div>
+      <pre class="logs-output mono" id="logsContent"></pre>
+    </div>
+  </div>
+
+  <!-- SFTP File Editor Drawer -->
+  <div class="drawer-backdrop hidden" id="editorDrawer">
+    <div class="drawer">
+      <div class="drawer-head">
+        <div>
+          <h3 id="editorTitle">Редактор файла</h3>
+          <span class="mono subtitle" id="editorPath"></span>
+        </div>
+        <div class="drawer-actions">
+          <button class="btn btn-primary btn-sm" id="btnSaveFile">Сохранить</button>
+          <button class="btn btn-ghost btn-sm" id="btnCloseEditor">Закрыть</button>
+        </div>
+      </div>
+      <textarea class="editor-textarea mono" id="editorContent" spellcheck="false"></textarea>
+    </div>
+  </div>
+
+  <!-- SSH Connect Modal -->
+  <div class="modal-backdrop hidden" id="connectModal">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>Подключение к серверу</h3>
+        <button class="btn btn-ghost btn-sm" id="btnCloseModal">✕</button>
+      </div>
+      <form id="connectForm" class="modal-body">
+        <div class="form-row-2">
+          <label class="field">
+            <span>Хост / IP</span>
+            <input type="text" class="input mono" id="inpHost" value="192.168.1.25" required />
+          </label>
+          <label class="field">
+            <span>Порт</span>
+            <input type="number" class="input mono" id="inpPort" value="22" required />
+          </label>
+        </div>
+        <label class="field">
+          <span>Пользователь</span>
+          <input type="text" class="input mono" id="inpUser" value="terminator" required />
+        </label>
+        <label class="field">
+          <span>Пароль SSH (оставьте пустым, если вход по ключу)</span>
+          <input type="password" class="input" id="inpPass" placeholder="••••••••" autocomplete="current-password" />
+        </label>
+        <div class="key-hint mono" id="keyHint">Проверка локальных SSH-ключей...</div>
+        <div class="error-box hidden" id="connectError"></div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" id="btnDisconnect" style="display:none">Отключиться</button>
+          <button type="button" class="btn btn-secondary" id="btnInstallSshKey" title="Создать ключ и прописать на сервер для автовхода">Установить ключ</button>
+          <button type="submit" class="btn btn-primary" id="btnDoConnect">Подключиться</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toasts"></div>
+
+  <script src="/vendor/xterm/lib/xterm.js"></script>
+  <script src="/vendor/xterm-fit/lib/addon-fit.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

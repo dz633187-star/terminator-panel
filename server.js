@@ -1,0 +1,868 @@
+const fs = require('fs');
+const http = require('http');
+const path = require('path');
+const express = require('express');
+const { WebSocketServer } = require('ws');
+const ssh = require('./sshManager');
+
+const app = express();
+const PORT = Number(process.env.PORT || 3080);
+const DATA_DIR = path.join(__dirname, 'data');
+const PASSWORDS_FILE = path.join(DATA_DIR, 'passwords.json');
+
+app.use(express.json());
+app.use(express.static(path.join(__dirname, 'public')));
+app.use('/vendor/xterm', express.static(path.join(__dirname, 'node_modules', '@xterm', 'xterm')));
+app.use('/vendor/xterm-fit', express.static(path.join(__dirname, 'node_modules', '@xterm', 'addon-fit')));
+
+function ensureDataDir() {
+  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (!fs.existsSync(PASSWORDS_FILE)) fs.writeFileSync(PASSWORDS_FILE, '[]', 'utf8');
+}
+
+function readPasswords() {
+  ensureDataDir();
+  try {
+    return JSON.parse(fs.readFileSync(PASSWORDS_FILE, 'utf8'));
+  } catch {
+    return [];
+  }
+}
+
+function writePasswords(items) {
+  ensureDataDir();
+  fs.writeFileSync(PASSWORDS_FILE, JSON.stringify(items, null, 2), 'utf8');
+}
+
+function handleApiError(res, err) {
+  if (err && err.message === 'NOT_CONNECTED') {
+    return res.status(401).json({ ok: false, code: 'NOT_CONNECTED', error: 'Сначала подключитесь по SSH к серверу' });
+  }
+  return res.status(500).json({ ok: false, error: err?.message || 'Internal error' });
+}
+
+// --- Connection endpoints ---
+app.get('/api/status', (_req, res) => {
+  res.json({ ok: true, ...ssh.getStatus() });
+});
+
+app.post('/api/connect', async (req, res) => {
+  try {
+    const status = await ssh.connect(req.body || {});
+    res.json({ ok: true, ...status });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message || 'Не удалось подключиться по SSH', ...ssh.getStatus() });
+  }
+});
+
+app.post('/api/disconnect', (_req, res) => {
+  ssh.disconnect();
+  res.json({ ok: true, ...ssh.getStatus() });
+});
+
+app.post('/api/setup-ssh-key', async (req, res) => {
+  try {
+    const status = await ssh.installPublicKey(req.body || {});
+    res.json({ ok: true, ...status });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message || 'Не удалось установить SSH-ключ' });
+  }
+});
+
+// --- Server telemetry (CPU, RAM, Disk, GPU) ---
+app.get('/api/telemetry', async (_req, res) => {
+  try {
+    const script = [
+      'echo "HOSTNAME=$(hostname)"',
+      'echo "OS=$(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -s)"',
+      'echo "KERNEL=$(uname -r)"',
+      'echo "UPTIME=$(uptime -p 2>/dev/null || uptime)"',
+      'echo "LOAD=$(cat /proc/loadavg 2>/dev/null | awk \'{print $1" "$2" "$3}\')"',
+      'echo "CORES=$(nproc 2>/dev/null || echo 1)"',
+      'read -r _ u1 n1 s1 i1 w1 q1 sq1 _ < /proc/stat; sleep 0.25; read -r _ u2 n2 s2 i2 w2 q2 sq2 _ < /proc/stat; t1=$((u1+n1+s1+i1+w1+q1+sq1)); t2=$((u2+n2+s2+i2+w2+q2+sq2)); dt=$((t2-t1)); di=$((i2-i1)); echo "CPU=$(awk -v dt=$dt -v di=$di \'BEGIN{if(dt>0) printf "%.0f", (dt-di)*100/dt; else print 0}\')"',
+      'echo "MEM=$(free -m 2>/dev/null | awk \'/Mem:/ {print $3" "$2}\')"',
+      'echo "DISK=$(df -BG / 2>/dev/null | awk \'NR==2 {gsub("G",""); print $3" "$2" "$5}\')"',
+      'echo "NET=$(awk \'/:/ && $1 !~ /lo:/ {rx+=$2; tx+=$10} END {print rx" "tx}\' /proc/net/dev 2>/dev/null)"',
+      'echo "DOCKER_VER=$(docker --version 2>/dev/null || echo none)"',
+      'if command -v nvidia-smi >/dev/null 2>&1; then echo "GPU_NVIDIA=$(nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits 2>/dev/null | head -n1)"; fi',
+      'if [ -r /sys/class/drm/card0/device/gpu_busy_percent ]; then echo "GPU_AMD_UTIL=$(cat /sys/class/drm/card0/device/gpu_busy_percent 2>/dev/null)"; fi',
+      'if [ -r /sys/class/drm/card0/device/mem_info_vram_used ]; then echo "GPU_AMD_VRAM=$(cat /sys/class/drm/card0/device/mem_info_vram_used 2>/dev/null) $(cat /sys/class/drm/card0/device/mem_info_vram_total 2>/dev/null)"; fi',
+    ].join('; ');
+
+    const { stdout } = await ssh.exec(script);
+    const data = {};
+    for (const line of stdout.split('\n')) {
+      const idx = line.indexOf('=');
+      if (idx > 0) {
+        data[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+      }
+    }
+
+    const [memUsed, memTotal] = (data.MEM || '0 0').split(/\s+/).map(Number);
+    const [diskUsed, diskTotal, diskPct] = (data.DISK || '0 0 0%').split(/\s+/);
+    const [netRx, netTx] = (data.NET || '0 0').split(/\s+/).map(Number);
+
+    let gpu = { available: false, name: '', utilPercent: 0, memUsedMb: 0, memTotalMb: 0, tempC: null };
+    if (data.GPU_NVIDIA) {
+      const parts = data.GPU_NVIDIA.split(',').map((s) => s.trim());
+      gpu = {
+        available: true,
+        name: parts[0] || 'NVIDIA GPU',
+        utilPercent: Math.max(0, Math.min(100, Math.round(Number(parts[1]) || 0))),
+        memUsedMb: Math.round(Number(parts[2]) || 0),
+        memTotalMb: Math.round(Number(parts[3]) || 0),
+        tempC: parts[4] !== undefined && parts[4] !== '' ? Math.round(Number(parts[4])) : null,
+      };
+    } else if (data.GPU_AMD_UTIL !== undefined) {
+      const [vUsed, vTotal] = (data.GPU_AMD_VRAM || '0 0').split(/\s+/).map(Number);
+      gpu = {
+        available: true,
+        name: 'AMD GPU',
+        utilPercent: Math.max(0, Math.min(100, Math.round(Number(data.GPU_AMD_UTIL) || 0))),
+        memUsedMb: Math.round((vUsed || 0) / (1024 * 1024)),
+        memTotalMb: Math.round((vTotal || 0) / (1024 * 1024)),
+        tempC: null,
+      };
+    }
+
+    res.json({
+      ok: true,
+      telemetry: {
+        hostname: data.HOSTNAME || ssh.config.host,
+        os: data.OS || 'Linux',
+        kernel: data.KERNEL || '',
+        uptime: (data.UPTIME || '').replace(/^up\s+/i, ''),
+        load: data.LOAD || '0.00 0.00 0.00',
+        cores: Number(data.CORES) || 1,
+        cpuPercent: Math.max(0, Math.min(100, Math.round(Number(data.CPU) || 0))),
+        memUsedMb: memUsed || 0,
+        memTotalMb: memTotal || 0,
+        diskUsedGb: Number(diskUsed) || 0,
+        diskTotalGb: Number(diskTotal) || 0,
+        diskPercent: parseInt(diskPct, 10) || 0,
+        netRxBytes: netRx || 0,
+        netTxBytes: netTx || 0,
+        gpu,
+        dockerAvailable: data.DOCKER_VER && data.DOCKER_VER !== 'none',
+        dockerVersion: data.DOCKER_VER || '',
+      },
+    });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+// --- Docker management ---
+function parseJsonLines(text) {
+  return text
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => {
+      try {
+        return JSON.parse(l);
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+}
+
+app.get('/api/docker', async (_req, res) => {
+  try {
+    const cmd = [
+      'docker ps -a --no-trunc --format "{{json .}}" 2>&1',
+      'echo "===STATS==="',
+      'docker stats --no-stream --format "{{json .}}" 2>/dev/null || true',
+      'echo "===IMAGES==="',
+      'docker images --format "{{json .}}" 2>/dev/null || true',
+    ].join('; ');
+
+    const { stdout } = await ssh.exec(cmd, 20000);
+    const [psPart, rest = ''] = stdout.split('===STATS===');
+    const [statsPart, imagesPart = ''] = rest.split('===IMAGES===');
+
+    if (psPart.includes('permission denied') || psPart.includes('Cannot connect to the Docker daemon')) {
+      return res.json({
+        ok: true,
+        dockerError: psPart.trim(),
+        containers: [],
+        images: [],
+      });
+    }
+
+    const rawContainers = parseJsonLines(psPart);
+    const rawStats = parseJsonLines(statsPart);
+    const rawImages = parseJsonLines(imagesPart);
+
+    const statsMap = new Map();
+    for (const st of rawStats) {
+      statsMap.set(st.Name || st.ID, st);
+    }
+
+    const containers = rawContainers.map((c) => {
+      const st = statsMap.get(c.Names) || statsMap.get(c.ID) || {};
+      const labels = {};
+      if (c.Labels) {
+        for (const pair of c.Labels.split(',')) {
+          const eq = pair.indexOf('=');
+          if (eq > 0) labels[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+        }
+      }
+      return {
+        id: c.ID,
+        shortId: (c.ID || '').slice(0, 12),
+        name: c.Names,
+        image: c.Image,
+        state: (c.State || '').toLowerCase(),
+        status: c.Status,
+        ports: c.Ports || '',
+        created: c.CreatedAt || c.RunningFor || '',
+        composeProject: labels['com.docker.compose.project'] || '',
+        composeService: labels['com.docker.compose.service'] || '',
+        composeWorkDir: labels['com.docker.compose.project.working_dir'] || '',
+        composeConfig: labels['com.docker.compose.project.config_files'] || '',
+        cpu: st.CPUPerc || '—',
+        mem: st.MemUsage || '—',
+        memPerc: st.MemPerc || '—',
+        netIO: st.NetIO || '—',
+      };
+    });
+
+    const images = rawImages.map((img) => ({
+      id: img.ID,
+      repository: img.Repository,
+      tag: img.Tag,
+      size: img.Size,
+      created: img.CreatedSince,
+    }));
+
+    res.json({ ok: true, containers, images });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/docker/:id/:action', async (req, res) => {
+  try {
+    const id = req.params.id.replace(/[^a-zA-Z0-9_.-]/g, '');
+    const action = req.params.action;
+    const allowed = new Set(['start', 'stop', 'restart', 'pause', 'unpause', 'rm']);
+    if (!allowed.has(action)) {
+      return res.status(400).json({ ok: false, error: 'Недопустимое действие' });
+    }
+    const cmd = action === 'rm' ? `docker rm -f ${id}` : `docker ${action} ${id}`;
+    const result = await ssh.exec(cmd, 30000);
+    if (result.code !== 0) {
+      return res.status(400).json({ ok: false, error: result.stderr || result.stdout || 'Docker error' });
+    }
+    res.json({ ok: true, output: result.stdout.trim() });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get('/api/docker/:id/logs', async (req, res) => {
+  try {
+    const id = req.params.id.replace(/[^a-zA-Z0-9_.-]/g, '');
+    const tail = Math.min(1000, Math.max(20, Number(req.query.tail) || 200));
+    const result = await ssh.exec(`docker logs --tail ${tail} --timestamps ${id} 2>&1`, 15000);
+    res.json({ ok: true, logs: result.stdout });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/docker/compose/:action', async (req, res) => {
+  try {
+    const action = req.params.action;
+    const { workDir, project } = req.body || {};
+    const allowed = new Set(['up', 'down', 'restart', 'pull']);
+    if (!allowed.has(action)) return res.status(400).json({ ok: false, error: 'Недопустимое действие Compose' });
+    if (!workDir) return res.status(400).json({ ok: false, error: 'Не указана папка проекта Compose' });
+    const safeDir = String(workDir).replace(/'/g, "'\\''");
+    let subCmd = 'docker compose up -d';
+    if (action === 'down') subCmd = 'docker compose down';
+    else if (action === 'restart') subCmd = 'docker compose restart';
+    else if (action === 'pull') subCmd = 'docker compose pull && docker compose up -d';
+    const result = await ssh.exec(`cd '${safeDir}' && ${subCmd} 2>&1`, 120000);
+    if (result.code !== 0) {
+      return res.status(400).json({ ok: false, error: result.stdout || result.stderr || `Compose ${project} error` });
+    }
+    res.json({ ok: true, output: result.stdout });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get('/api/docker/df', async (_req, res) => {
+  try {
+    const { stdout } = await ssh.exec('docker system df --format "{{json .}}" 2>/dev/null || true', 15000);
+    res.json({ ok: true, items: parseJsonLines(stdout) });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/docker/prune', async (_req, res) => {
+  try {
+    const result = await ssh.exec('docker system prune -f 2>&1', 60000);
+    res.json({ ok: true, output: result.stdout });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+// --- Sites & Web Services Discovery ---
+function parseNginxConfig(rawText, hostIp) {
+  const sites = [];
+  const serverBlocks = rawText.split(/server\s*\{/).slice(1);
+  for (const block of serverBlocks) {
+    const namesMatch = block.match(/server_name\s+([^;]+);/);
+    const listenMatches = [...block.matchAll(/listen\s+([^;]+);/g)].map((m) => m[1].trim());
+    const proxyMatch = block.match(/proxy_pass\s+([^;]+);/);
+    const rootMatch = block.match(/root\s+([^;]+);/);
+    const hasSsl = listenMatches.some((l) => l.includes('443') || l.includes('ssl')) || /ssl_certificate\s+/.test(block);
+
+    const names = namesMatch
+      ? namesMatch[1]
+          .trim()
+          .split(/\s+/)
+          .filter((n) => n && n !== '_' && n !== 'localhost')
+      : [];
+
+    let port = 80;
+    for (const l of listenMatches) {
+      const pm = l.match(/(?:^|:)(\d+)/);
+      if (pm) {
+        port = Number(pm[1]);
+        if (port === 443) break;
+      }
+    }
+
+    const domain = names[0] || hostIp;
+    const protocol = hasSsl || port === 443 ? 'https' : 'http';
+    const portSuffix = (protocol === 'http' && port === 80) || (protocol === 'https' && port === 443) ? '' : `:${port}`;
+
+    sites.push({
+      name: names.length > 0 ? names.join(', ') : `Nginx :${port}`,
+      url: `${protocol}://${domain}${portSuffix}`,
+      fallbackUrl: `${protocol}://${hostIp}${portSuffix}`,
+      port,
+      protocol,
+      source: 'nginx',
+      target: proxyMatch ? proxyMatch[1].trim() : rootMatch ? `static: ${rootMatch[1].trim()}` : 'nginx',
+      ssl: hasSsl,
+    });
+  }
+  return sites;
+}
+
+function parseCaddyConfig(rawText, hostIp) {
+  const sites = [];
+  const lines = rawText.split('\n');
+  let currentSite = null;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    if (line.endsWith('{') && !line.startsWith('handle') && !line.startsWith('route')) {
+      const addr = line.slice(0, -1).trim().split(/\s+/)[0];
+      if (addr && !addr.startsWith(':')) {
+        const isHttp = addr.startsWith('http://');
+        const clean = addr.replace(/^https?:\/\//, '');
+        currentSite = {
+          name: clean,
+          url: addr.startsWith('http') ? addr : `https://${clean}`,
+          fallbackUrl: `http://${hostIp}`,
+          port: isHttp ? 80 : 443,
+          protocol: isHttp ? 'http' : 'https',
+          source: 'caddy',
+          target: 'caddy',
+          ssl: !isHttp,
+        };
+        sites.push(currentSite);
+      } else if (addr.startsWith(':')) {
+        const port = Number(addr.slice(1)) || 80;
+        currentSite = {
+          name: `Caddy :${port}`,
+          url: `http://${hostIp}:${port}`,
+          fallbackUrl: `http://${hostIp}:${port}`,
+          port,
+          protocol: 'http',
+          source: 'caddy',
+          target: 'caddy',
+          ssl: false,
+        };
+        sites.push(currentSite);
+      }
+    } else if (currentSite && line.startsWith('reverse_proxy')) {
+      currentSite.target = line.replace('reverse_proxy', '').trim();
+    } else if (line === '}') {
+      currentSite = null;
+    }
+  }
+  return sites;
+}
+
+function parseDockerPublishedSites(containers, hostIp) {
+  const sites = [];
+  const seen = new Set();
+  for (const c of containers) {
+    if (c.state !== 'running') continue;
+    const labels = c.labels || {};
+    for (const [k, v] of Object.entries(labels)) {
+      if (k.includes('traefik.http.routers') && k.endsWith('.rule')) {
+        const hosts = [...v.matchAll(/Host\(`([^`]+)`\)/g)].map((m) => m[1]);
+        for (const h of hosts) {
+          const key = `traefik:${h}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            sites.push({
+              name: h,
+              url: `https://${h}`,
+              fallbackUrl: `http://${h}`,
+              port: 443,
+              protocol: 'https',
+              source: 'traefik',
+              target: `container:${c.name}`,
+              containerName: c.name,
+              ssl: true,
+            });
+          }
+        }
+      }
+    }
+
+    const portMatches = [...(c.ports || '').matchAll(/(?:0\.0\.0\.0|:::|\[::\]):(\d+)->(\d+)\/tcp/g)];
+    for (const m of portMatches) {
+      const hostPort = Number(m[1]);
+      if ([22, 53, 3306, 5432, 6379, 27017].includes(hostPort)) continue;
+      const key = `port:${hostPort}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        const proto = hostPort === 443 || hostPort === 8443 || hostPort === 9443 ? 'https' : 'http';
+        sites.push({
+          name: c.name,
+          url: `${proto}://${hostIp}:${hostPort}`,
+          fallbackUrl: `${proto}://${hostIp}:${hostPort}`,
+          port: hostPort,
+          protocol: proto,
+          source: 'docker',
+          target: `${c.name} (→ :${m[2]})`,
+          containerName: c.name,
+          ssl: proto === 'https',
+        });
+      }
+    }
+  }
+  return sites;
+}
+
+async function detectPortProtocols(ports) {
+  const cleanPorts = [...new Set(ports.map(Number).filter((p) => p > 0 && p < 65536))].slice(0, 30);
+  if (cleanPorts.length === 0) return {};
+
+  const cmd = cleanPorts
+    .map(
+      (p) =>
+        `(https_code=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 1 https://127.0.0.1:${p}/ 2>/dev/null || echo 000); ` +
+        `if [ "$https_code" != "000" ]; then echo "${p}=https:$https_code"; ` +
+        `else http_code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 1 http://127.0.0.1:${p}/ 2>/dev/null || echo 000); echo "${p}=http:$http_code"; fi) &`
+    )
+    .join(' ') + ' wait';
+
+  const { stdout } = await ssh.exec(cmd, 10000);
+  const map = {};
+  for (const line of stdout.split('\n')) {
+    const m = line.trim().match(/^(\d+)=(https?):(\d+)$/);
+    if (m) {
+      map[Number(m[1])] = { protocol: m[2], code: Number(m[3]) };
+    }
+  }
+  return map;
+}
+
+app.get('/api/sites', async (_req, res) => {
+  try {
+    const hostIp = ssh.config.host;
+    const probeCmd = [
+      'echo "===NGINX==="',
+      'cat /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf 2>/dev/null || true',
+      'echo "===CADDY==="',
+      'cat /etc/caddy/Caddyfile 2>/dev/null || true',
+      'echo "===DOCKER==="',
+      'docker ps --format "{{json .}}" 2>/dev/null || true',
+      'echo "===PORTS==="',
+      'ss -tlnp 2>/dev/null || netstat -tlnp 2>/dev/null || true',
+    ].join('; ');
+
+    const { stdout } = await ssh.exec(probeCmd, 15000);
+    const [, afterNginx = ''] = stdout.split('===NGINX===');
+    const [nginxRaw, afterCaddy = ''] = afterNginx.split('===CADDY===');
+    const [caddyRaw, afterDocker = ''] = afterCaddy.split('===DOCKER===');
+    const [dockerRaw, portsRaw = ''] = afterDocker.split('===PORTS===');
+
+    const nginxSites = parseNginxConfig(nginxRaw, hostIp);
+    const caddySites = parseCaddyConfig(caddyRaw, hostIp);
+
+    const dockerContainers = parseJsonLines(dockerRaw).map((c) => {
+      const labels = {};
+      if (c.Labels) {
+        for (const pair of c.Labels.split(',')) {
+          const eq = pair.indexOf('=');
+          if (eq > 0) labels[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+        }
+      }
+      return {
+        name: c.Names,
+        state: (c.State || '').toLowerCase(),
+        ports: c.Ports || '',
+        labels,
+      };
+    });
+
+    const dockerSites = parseDockerPublishedSites(dockerContainers, hostIp);
+
+    const knownPorts = new Set([
+      ...nginxSites.map((s) => s.port),
+      ...caddySites.map((s) => s.port),
+      ...dockerSites.map((s) => s.port),
+    ]);
+    const ignoredPorts = new Set([22, 25, 53, 111, 3306, 5432, 6379, 27017, 5355]);
+    const portSites = [];
+
+    for (const line of portsRaw.split('\n')) {
+      const m = line.match(/(?:0\.0\.0\.0|\*|\[::\]|:::):(\d+)\s/);
+      if (!m) continue;
+      const port = Number(m[1]);
+      if (knownPorts.has(port) || ignoredPorts.has(port)) continue;
+      knownPorts.add(port);
+      const procMatch = line.match(/users:\(\("([^"]+)"/);
+      const procName = procMatch ? procMatch[1] : `Service :${port}`;
+      const proto = port === 443 || port === 8443 || port === 9443 ? 'https' : 'http';
+      portSites.push({
+        name: procName,
+        url: `${proto}://${hostIp}:${port}`,
+        fallbackUrl: `${proto}://${hostIp}:${port}`,
+        port,
+        protocol: proto,
+        source: 'port',
+        target: `process: ${procName}`,
+        ssl: proto === 'https',
+      });
+    }
+
+    const allSites = [];
+    const seenUrls = new Set();
+    for (const s of [...nginxSites, ...caddySites, ...dockerSites, ...portSites]) {
+      const key = `${s.url}|${s.port}`;
+      if (!seenUrls.has(key)) {
+        seenUrls.add(key);
+        allSites.push(s);
+      }
+    }
+
+    // Live-detect HTTP vs HTTPS for each port on the server
+    const protoMap = await detectPortProtocols(allSites.map((s) => s.port));
+    for (const s of allSites) {
+      const probed = protoMap[s.port];
+      if (probed && probed.code > 0) {
+        s.protocol = probed.protocol;
+        s.ssl = probed.protocol === 'https';
+        s.httpCode = probed.code;
+        s.url = s.url.replace(/^https?:\/\//, `${probed.protocol}://`);
+      }
+    }
+
+    res.json({ ok: true, sites: allSites });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/sites/check', async (req, res) => {
+  try {
+    const ports = Array.isArray(req.body?.ports) ? req.body.ports : [];
+    const protoMap = await detectPortProtocols(ports);
+    const results = {};
+    for (const [p, info] of Object.entries(protoMap)) {
+      results[p] = info.code;
+    }
+    res.json({ ok: true, results, details: protoMap });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+// --- Passwords Vault API ---
+app.get('/api/passwords', (_req, res) => {
+  res.json({ ok: true, items: readPasswords() });
+});
+
+app.post('/api/passwords', (req, res) => {
+  const { siteName, siteUrl, username, password, note } = req.body || {};
+  if (!siteName || !username || !password) {
+    return res.status(400).json({ ok: false, error: 'Укажите сайт, логин и пароль' });
+  }
+  const items = readPasswords();
+  const entry = {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    siteName: String(siteName).trim(),
+    siteUrl: String(siteUrl || '').trim(),
+    username: String(username).trim(),
+    password: String(password),
+    note: String(note || '').trim(),
+    updatedAt: new Date().toISOString(),
+  };
+  items.unshift(entry);
+  writePasswords(items);
+  res.json({ ok: true, item: entry });
+});
+
+app.put('/api/passwords/:id', (req, res) => {
+  const items = readPasswords();
+  const idx = items.findIndex((i) => i.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ ok: false, error: 'Запись не найдена' });
+  const { siteName, siteUrl, username, password, note } = req.body || {};
+  items[idx] = {
+    ...items[idx],
+    siteName: siteName !== undefined ? String(siteName).trim() : items[idx].siteName,
+    siteUrl: siteUrl !== undefined ? String(siteUrl).trim() : items[idx].siteUrl,
+    username: username !== undefined ? String(username).trim() : items[idx].username,
+    password: password !== undefined ? String(password) : items[idx].password,
+    note: note !== undefined ? String(note).trim() : items[idx].note,
+    updatedAt: new Date().toISOString(),
+  };
+  writePasswords(items);
+  res.json({ ok: true, item: items[idx] });
+});
+
+app.delete('/api/passwords/:id', (req, res) => {
+  const items = readPasswords().filter((i) => i.id !== req.params.id);
+  writePasswords(items);
+  res.json({ ok: true });
+});
+
+app.post('/api/passwords/import', (req, res) => {
+  const incoming = Array.isArray(req.body?.items) ? req.body.items : [];
+  if (incoming.length === 0) {
+    return res.status(400).json({ ok: false, error: 'Файл не содержит записей паролей' });
+  }
+  const existing = readPasswords();
+  const seen = new Set(existing.map((i) => `${i.siteName}|${i.username}`));
+  let added = 0;
+  for (const raw of incoming) {
+    if (!raw?.siteName || !raw?.username || !raw?.password) continue;
+    const key = `${String(raw.siteName).trim()}|${String(raw.username).trim()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    existing.push({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      siteName: String(raw.siteName).trim(),
+      siteUrl: String(raw.siteUrl || '').trim(),
+      username: String(raw.username).trim(),
+      password: String(raw.password),
+      note: String(raw.note || '').trim(),
+      updatedAt: raw.updatedAt || new Date().toISOString(),
+    });
+    added++;
+  }
+  writePasswords(existing);
+  res.json({ ok: true, added, total: existing.length, items: existing });
+});
+
+// --- SFTP File Manager ---
+app.get('/api/sftp/list', async (req, res) => {
+  try {
+    const sftp = await ssh.getSftp();
+    let targetPath = String(req.query.path || '').trim();
+    if (!targetPath) {
+      const homeRes = await ssh.exec('echo "$HOME"');
+      targetPath = homeRes.stdout.trim() || '/';
+    }
+    sftp.readdir(targetPath, (err, list) => {
+      try { sftp.end(); } catch (_) {}
+      if (err) return res.status(400).json({ ok: false, error: err.message });
+      const items = (list || [])
+        .map((item) => {
+          const isDir = (item.attrs.mode & 0o170000) === 0o040000;
+          const isLink = (item.attrs.mode & 0o170000) === 0o120000;
+          return {
+            name: item.filename,
+            type: isDir ? 'dir' : isLink ? 'link' : 'file',
+            size: item.attrs.size || 0,
+            mtime: (item.attrs.mtime || 0) * 1000,
+          };
+        })
+        .sort((a, b) => (a.type === 'dir' && b.type !== 'dir' ? -1 : a.type !== 'dir' && b.type === 'dir' ? 1 : a.name.localeCompare(b.name)));
+      res.json({ ok: true, path: targetPath, items });
+    });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get('/api/sftp/read', async (req, res) => {
+  try {
+    const filePath = String(req.query.path || '');
+    if (!filePath) return res.status(400).json({ ok: false, error: 'Не указан путь' });
+    const sftp = await ssh.getSftp();
+    sftp.stat(filePath, (statErr, stats) => {
+      if (statErr) {
+        try { sftp.end(); } catch (_) {}
+        return res.status(400).json({ ok: false, error: statErr.message });
+      }
+      if (stats.size > 1024 * 1024) {
+        try { sftp.end(); } catch (_) {}
+        return res.status(400).json({ ok: false, error: 'Файл больше 1 МБ (используйте скачивание)' });
+      }
+      sftp.readFile(filePath, 'utf8', (err, data) => {
+        try { sftp.end(); } catch (_) {}
+        if (err) return res.status(400).json({ ok: false, error: err.message });
+        res.json({ ok: true, path: filePath, content: data });
+      });
+    });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/sftp/write', async (req, res) => {
+  try {
+    const { path: filePath, content } = req.body || {};
+    if (!filePath) return res.status(400).json({ ok: false, error: 'Не указан путь' });
+    const sftp = await ssh.getSftp();
+    sftp.writeFile(filePath, String(content ?? ''), 'utf8', (err) => {
+      try { sftp.end(); } catch (_) {}
+      if (err) return res.status(400).json({ ok: false, error: err.message });
+      res.json({ ok: true });
+    });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.get('/api/sftp/download', async (req, res) => {
+  try {
+    const filePath = String(req.query.path || '');
+    if (!filePath) return res.status(400).send('Path required');
+    const sftp = await ssh.getSftp();
+    const filename = path.posix.basename(filePath);
+    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(filename)}"`);
+    const stream = sftp.createReadStream(filePath);
+    stream.on('error', (err) => {
+      try { sftp.end(); } catch (_) {}
+      if (!res.headersSent) res.status(400).send(err.message);
+    });
+    stream.on('close', () => {
+      try { sftp.end(); } catch (_) {}
+    });
+    stream.pipe(res);
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/sftp/mkdir', async (req, res) => {
+  try {
+    const { path: dirPath } = req.body || {};
+    if (!dirPath) return res.status(400).json({ ok: false, error: 'Не указан путь' });
+    const sftp = await ssh.getSftp();
+    sftp.mkdir(dirPath, (err) => {
+      try { sftp.end(); } catch (_) {}
+      if (err) return res.status(400).json({ ok: false, error: err.message });
+      res.json({ ok: true });
+    });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/sftp/delete', async (req, res) => {
+  try {
+    const { path: targetPath, type } = req.body || {};
+    if (!targetPath) return res.status(400).json({ ok: false, error: 'Не указан путь' });
+    const sftp = await ssh.getSftp();
+    const fn = type === 'dir' ? 'rmdir' : 'unlink';
+    sftp[fn](targetPath, (err) => {
+      try { sftp.end(); } catch (_) {}
+      if (err) return res.status(400).json({ ok: false, error: err.message });
+      res.json({ ok: true });
+    });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+// --- Systemd Services ---
+app.get('/api/services', async (_req, res) => {
+  try {
+    const cmd = 'systemctl list-units --type=service --all --no-pager --no-legend --plain 2>/dev/null | head -n 200';
+    const { stdout } = await ssh.exec(cmd, 15000);
+    const services = [];
+    for (const line of stdout.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const parts = trimmed.split(/\s+/);
+      if (parts.length < 4) continue;
+      const unit = parts[0].replace(/\.service$/, '');
+      const load = parts[1];
+      const active = parts[2];
+      const sub = parts[3];
+      const description = parts.slice(4).join(' ');
+      services.push({ unit, load, active, sub, description });
+    }
+    res.json({ ok: true, services });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+app.post('/api/services/:name/:action', async (req, res) => {
+  try {
+    const name = req.params.name.replace(/[^a-zA-Z0-9_@.-]/g, '');
+    const action = req.params.action;
+    const allowed = new Set(['start', 'stop', 'restart']);
+    if (!allowed.has(action)) return res.status(400).json({ ok: false, error: 'Недопустимое действие' });
+    const result = await ssh.exec(`sudo -n systemctl ${action} ${name}.service 2>&1 || systemctl ${action} ${name}.service 2>&1`, 20000);
+    if (result.code !== 0) {
+      return res.status(400).json({ ok: false, error: result.stdout || result.stderr || 'systemctl error (возможно нужен sudo без пароля)' });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    handleApiError(res, err);
+  }
+});
+
+const server = http.createServer(app);
+const wssSsh = new WebSocketServer({ noServer: true });
+const wssLogs = new WebSocketServer({ noServer: true });
+
+wssSsh.on('connection', (ws, req) => {
+  const url = new URL(req.url, `http://localhost:${PORT}`);
+  const cols = Number(url.searchParams.get('cols')) || 100;
+  const rows = Number(url.searchParams.get('rows')) || 30;
+  const cmd = url.searchParams.get('cmd') || '';
+  ssh.openShell(ws, { cols, rows, initialCommand: cmd });
+});
+
+wssLogs.on('connection', (ws, req) => {
+  const url = new URL(req.url, `http://localhost:${PORT}`);
+  const id = url.searchParams.get('id') || '';
+  ssh.streamLogs(ws, id);
+});
+
+server.on('upgrade', (req, socket, head) => {
+  const pathname = new URL(req.url, `http://localhost:${PORT}`).pathname;
+  if (pathname === '/ws/ssh') {
+    wssSsh.handleUpgrade(req, socket, head, (ws) => wssSsh.emit('connection', ws, req));
+  } else if (pathname === '/ws/logs') {
+    wssLogs.handleUpgrade(req, socket, head, (ws) => wssLogs.emit('connection', ws, req));
+  } else {
+    socket.destroy();
+  }
+});
+
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`Terminator Dashboard running at http://127.0.0.1:${PORT}`);
+});

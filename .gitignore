@@ -1,0 +1,4 @@
+node_modules/
+.app-profile/
+data/passwords.json
+*.log
