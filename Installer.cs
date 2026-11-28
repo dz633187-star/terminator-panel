@@ -6,6 +6,7 @@ using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace TerminatorSetup
 {
@@ -219,6 +220,22 @@ namespace TerminatorSetup
                 string startMenuDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Start Menu\Programs");
                 string startShortcut = Path.Combine(startMenuDir, "Terminator Panel.lnk");
                 CreateShortcut(startShortcut, dest);
+
+                try
+                {
+                    using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\TerminatorPanel"))
+                    {
+                        key.SetValue("DisplayName", "Terminator Panel");
+                        key.SetValue("DisplayVersion", "1.1.0");
+                        key.SetValue("Publisher", "dz633187-star");
+                        key.SetValue("InstallLocation", dest);
+                        key.SetValue("DisplayIcon", Path.Combine(dest, "Terminator Panel.exe"));
+                        key.SetValue("UninstallString", "\"" + Path.Combine(dest, "Uninstall.exe") + "\"");
+                        key.SetValue("NoModify", 1, RegistryValueKind.DWord);
+                        key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+                    }
+                }
+                catch { }
 
                 if (chkDesktop.Checked)
                 {
