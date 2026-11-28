@@ -24,9 +24,55 @@ namespace TerminatorUninstall
         private Button btnUninstall;
         private string installDir;
 
+        private static string ResolveInstallDir()
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\TerminatorPanel"))
+                {
+                    if (key != null)
+                    {
+                        string regPath = key.GetValue("InstallLocation") as string;
+                        if (!string.IsNullOrWhiteSpace(regPath))
+                        {
+                            return Path.GetFullPath(regPath).TrimEnd('\\');
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "TerminatorPanel"
+            );
+        }
+
+        private static bool IsSafeAppFolder(string dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir)) return false;
+            string norm = Path.GetFullPath(dir).TrimEnd('\\').ToLowerInvariant();
+            string[] forbidden = new[]
+            {
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"),
+                Path.GetPathRoot(norm) ?? ""
+            };
+            foreach (string f in forbidden)
+            {
+                if (!string.IsNullOrEmpty(f) && norm == Path.GetFullPath(f).TrimEnd('\\').ToLowerInvariant())
+                    return false;
+            }
+            return File.Exists(Path.Combine(dir, "Terminator Panel.exe")) && File.Exists(Path.Combine(dir, "server.js"));
+        }
+
         public UninstallForm()
         {
-            installDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+            installDir = ResolveInstallDir();
 
             Color bg = Color.FromArgb(18, 19, 22);
             Color panel = Color.FromArgb(25, 27, 32);
@@ -126,16 +172,18 @@ namespace TerminatorUninstall
                     if (Directory.Exists(dataDir)) Directory.Delete(dataDir, true);
                 }
 
-                // Self-delete install directory after process exits
-                var psi = new ProcessStartInfo
+                if (Directory.Exists(installDir) && IsSafeAppFolder(installDir))
                 {
-                    FileName = "cmd.exe",
-                    Arguments = "/c timeout /t 2 /nobreak >nul & rmdir /s /q \"" + installDir + "\"",
-                    WindowStyle = ProcessWindowStyle.Hidden,
-                    CreateNoWindow = true,
-                    UseShellExecute = false
-                };
-                Process.Start(psi);
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = "cmd.exe",
+                        Arguments = "/c timeout /t 2 /nobreak >nul & rmdir /s /q \"" + installDir + "\"",
+                        WindowStyle = ProcessWindowStyle.Hidden,
+                        CreateNoWindow = true,
+                        UseShellExecute = false
+                    };
+                    Process.Start(psi);
+                }
 
                 MessageBox.Show("Terminator Panel удалён с вашего компьютера.", "Удаление завершено", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 Close();
