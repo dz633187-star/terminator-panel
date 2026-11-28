@@ -1,4 +1,6 @@
 node_modules/
+electron/
+.webview2/
 .app-profile/
 data/passwords.json
 dist/

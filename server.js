@@ -6,8 +6,8 @@ const { WebSocketServer } = require('ws');
 const ssh = require('./sshManager');
 
 const app = express();
-const PORT = Number(process.env.PORT || 3080);
-const DATA_DIR = path.join(__dirname, 'data');
+const DEFAULT_PORT = Number(process.env.PORT || 3080);
+const DATA_DIR = process.env.TERMINATOR_DATA_DIR || path.join(__dirname, 'data');
 const PASSWORDS_FILE = path.join(DATA_DIR, 'passwords.json');
 
 app.use(express.json());
@@ -839,7 +839,7 @@ const wssSsh = new WebSocketServer({ noServer: true });
 const wssLogs = new WebSocketServer({ noServer: true });
 
 wssSsh.on('connection', (ws, req) => {
-  const url = new URL(req.url, `http://localhost:${PORT}`);
+  const url = new URL(req.url, 'http://127.0.0.1');
   const cols = Number(url.searchParams.get('cols')) || 100;
   const rows = Number(url.searchParams.get('rows')) || 30;
   const cmd = url.searchParams.get('cmd') || '';
@@ -847,13 +847,13 @@ wssSsh.on('connection', (ws, req) => {
 });
 
 wssLogs.on('connection', (ws, req) => {
-  const url = new URL(req.url, `http://localhost:${PORT}`);
+  const url = new URL(req.url, 'http://127.0.0.1');
   const id = url.searchParams.get('id') || '';
   ssh.streamLogs(ws, id);
 });
 
 server.on('upgrade', (req, socket, head) => {
-  const pathname = new URL(req.url, `http://localhost:${PORT}`).pathname;
+  const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
   if (pathname === '/ws/ssh') {
     wssSsh.handleUpgrade(req, socket, head, (ws) => wssSsh.emit('connection', ws, req));
   } else if (pathname === '/ws/logs') {
@@ -863,6 +863,25 @@ server.on('upgrade', (req, socket, head) => {
   }
 });
 
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`Terminator Dashboard running at http://127.0.0.1:${PORT}`);
-});
+function startServer(port = DEFAULT_PORT) {
+  return new Promise((resolve, reject) => {
+    server.once('error', (err) => {
+      if (err.code === 'EADDRINUSE' && port !== 0) {
+        server.listen(0, '127.0.0.1', () => resolve(server.address().port));
+      } else {
+        reject(err);
+      }
+    });
+    server.listen(port, '127.0.0.1', () => {
+      const actualPort = server.address().port;
+      console.log(`Terminator Dashboard running at http://127.0.0.1:${actualPort}`);
+      resolve(actualPort);
+    });
+  });
+}
+
+if (require.main === module) {
+  startServer(DEFAULT_PORT);
+}
+
+module.exports = { startServer, server };

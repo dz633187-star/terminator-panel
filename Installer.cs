@@ -165,10 +165,10 @@ namespace TerminatorSetup
             Type shellType = Type.GetTypeFromProgID("WScript.Shell");
             dynamic shell = Activator.CreateInstance(shellType);
             dynamic lnk = shell.CreateShortcut(shortcutPath);
-            lnk.TargetPath = "wscript.exe";
-            lnk.Arguments = "\"" + Path.Combine(targetDir, "launch.vbs") + "\"";
+            string exePath = Path.Combine(targetDir, "Terminator Panel.exe");
+            lnk.TargetPath = exePath;
             lnk.WorkingDirectory = targetDir;
-            lnk.IconLocation = Path.Combine(targetDir, "public", "favicon.ico") + ",0";
+            lnk.IconLocation = exePath + ",0";
             lnk.Description = "Terminator Server Control Panel";
             lnk.Save();
             Marshal.FinalReleaseComObject(lnk);
@@ -209,27 +209,9 @@ namespace TerminatorSetup
                 }
                 File.Delete(tempZip);
 
-                if (!Directory.Exists(Path.Combine(dest, "node_modules")))
-                {
-                    SetStatus("Установка зависимостей (npm install)...");
-                    var npmPsi = new ProcessStartInfo
-                    {
-                        FileName = "cmd.exe",
-                        Arguments = "/c npm install --ignore-scripts",
-                        WorkingDirectory = dest,
-                        WindowStyle = ProcessWindowStyle.Hidden,
-                        CreateNoWindow = true,
-                        UseShellExecute = false
-                    };
-                    using (Process p = Process.Start(npmPsi))
-                    {
-                        p.WaitForExit();
-                    }
-                }
-
                 if (chkImport.Checked && File.Exists(txtImport.Text))
                 {
-                    string dataDir = Path.Combine(dest, "data");
+                    string dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "terminator-dashboard", "data");
                     Directory.CreateDirectory(dataDir);
                     File.Copy(txtImport.Text, Path.Combine(dataDir, "passwords.json"), true);
                 }
@@ -272,7 +254,7 @@ namespace TerminatorSetup
 
                 if (chkLaunch.Checked)
                 {
-                    Process.Start("wscript.exe", "\"" + Path.Combine(dest, "launch.vbs") + "\"");
+                    Process.Start(Path.Combine(dest, "Terminator Panel.exe"));
                 }
                 Close();
             }
