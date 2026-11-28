@@ -115,6 +115,7 @@ html, body {
   border: 1px solid var(--border-hairline);
   border-radius: 5px;
   font-size: 12px;
+  white-space: nowrap;
 }
 .tele-label { color: var(--text-muted); }
 .tele-val { color: var(--text-primary); font-weight: 500; }
@@ -281,6 +282,7 @@ h3 {
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
   transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
 .btn-sm { padding: 4px 10px; font-size: 12px; }

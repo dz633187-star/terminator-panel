@@ -1394,7 +1394,42 @@ $('#passForm').addEventListener('submit', async (e) => {
   }
 });
 
+async function checkAppUpdate() {
+  try {
+    const res = await api('/api/app/update-check');
+    if (res.currentVersion) {
+      $('#railVersion').textContent = `v${res.currentVersion}`;
+    }
+    if (res.hasUpdate && res.downloadUrl) {
+      const btn = $('#btnUpdateApp');
+      btn.textContent = `Обновить до v${res.latestVersion}`;
+      btn.dataset.url = res.downloadUrl;
+      btn.classList.remove('hidden');
+    }
+  } catch (_) {}
+}
+
+$('#btnUpdateApp').addEventListener('click', async () => {
+  const btn = $('#btnUpdateApp');
+  const url = btn.dataset.url;
+  if (!url) return;
+  if (!confirm(`Скачать и запустить установщик обновления (${btn.textContent})?`)) return;
+  btn.disabled = true;
+  btn.textContent = 'Скачивание...';
+  try {
+    await api('/api/app/update-install', {
+      method: 'POST',
+      body: JSON.stringify({ downloadUrl: url }),
+    });
+    toast('Запуск установщика...');
+  } catch (err) {
+    toast(`Ошибка обновления: ${err.message}`, 'err');
+    btn.disabled = false;
+  }
+});
+
 // Init
 populateSiteSelect();
 updateLiveButton();
 fetchStatus();
+checkAppUpdate();

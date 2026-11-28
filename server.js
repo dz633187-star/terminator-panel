@@ -41,6 +41,69 @@ function handleApiError(res, err) {
   return res.status(500).json({ ok: false, error: err?.message || 'Internal error' });
 }
 
+// --- App Auto-Update (GitHub Releases) ---
+const APP_PKG = require('./package.json');
+const GITHUB_REPO = 'dz633187-star/terminator-panel';
+
+function compareSemver(a, b) {
+  const pa = String(a).replace(/^v/i, '').split('.').map(Number);
+  const pb = String(b).replace(/^v/i, '').split('.').map(Number);
+  for (let i = 0; i < 3; i++) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da > db) return 1;
+    if (da < db) return -1;
+  }
+  return 0;
+}
+
+app.get('/api/app/update-check', async (_req, res) => {
+  try {
+    const resp = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'TerminatorPanel' },
+    });
+    if (!resp.ok) {
+      return res.json({ ok: true, currentVersion: APP_PKG.version, hasUpdate: false });
+    }
+    const rel = await resp.json();
+    const latestVersion = (rel.tag_name || '').replace(/^v/i, '');
+    const exeAsset = (rel.assets || []).find((a) => a.name.endsWith('.exe'));
+    const hasUpdate = Boolean(latestVersion && compareSemver(latestVersion, APP_PKG.version) > 0 && exeAsset);
+    res.json({
+      ok: true,
+      currentVersion: APP_PKG.version,
+      latestVersion,
+      hasUpdate,
+      downloadUrl: exeAsset?.browser_download_url || '',
+      releaseUrl: rel.html_url || '',
+    });
+  } catch (err) {
+    res.json({ ok: true, currentVersion: APP_PKG.version, hasUpdate: false, error: err.message });
+  }
+});
+
+app.post('/api/app/update-install', async (req, res) => {
+  try {
+    const { downloadUrl } = req.body || {};
+    if (!downloadUrl || !String(downloadUrl).startsWith('https://github.com/')) {
+      return res.status(400).json({ ok: false, error: 'Некорректная ссылка обновления' });
+    }
+    const os = require('os');
+    const { spawn } = require('child_process');
+    const tmpExe = path.join(os.tmpdir(), 'TerminatorPanel-Setup.exe');
+    const resp = await fetch(downloadUrl, { headers: { 'User-Agent': 'TerminatorPanel' } });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const buf = Buffer.from(await resp.arrayBuffer());
+    fs.writeFileSync(tmpExe, buf);
+
+    spawn('cmd.exe', ['/c', 'start', '', tmpExe], { detached: true, stdio: 'ignore' }).unref();
+    res.json({ ok: true });
+    setTimeout(() => process.exit(0), 600);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 // --- Connection endpoints ---
 app.get('/api/status', (_req, res) => {
   res.json({ ok: true, ...ssh.getStatus() });

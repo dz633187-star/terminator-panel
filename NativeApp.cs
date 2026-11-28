@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -27,6 +28,22 @@ namespace TerminatorApp
         private Process nodeProc;
         private string appDir;
 
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        private void EnableDarkTitleBar()
+        {
+            try
+            {
+                int useDark = 1;
+                if (DwmSetWindowAttribute(Handle, 20, ref useDark, sizeof(int)) != 0)
+                {
+                    DwmSetWindowAttribute(Handle, 19, ref useDark, sizeof(int));
+                }
+            }
+            catch { }
+        }
+
         public MainForm()
         {
             appDir = AppDomain.CurrentDomain.BaseDirectory;
@@ -36,6 +53,7 @@ namespace TerminatorApp
             MinimumSize = new Size(960, 620);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Color.FromArgb(18, 19, 22);
+            EnableDarkTitleBar();
 
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
