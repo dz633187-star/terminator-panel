@@ -1,4 +1,5 @@
 node_modules/
 .app-profile/
 data/passwords.json
+dist/
 *.log
