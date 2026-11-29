@@ -18,7 +18,7 @@
       <div class="topbar-left">
         <div class="server-badge">
           <span class="led" id="connLed"></span>
-          <span class="mono server-target" id="serverTargetLabel">terminator@192.168.1.25</span>
+          <span class="mono server-target" id="serverTargetLabel">Сервер не выбран</span>
         </div>
         <span class="conn-state" id="connStateText">Не подключено</span>
       </div>
@@ -119,7 +119,7 @@
           <div class="view-header">
             <div>
               <h1>Состояние сервера</h1>
-              <p class="subtitle">Телеметрия, запущенные сайты и контейнеры на <span class="mono">192.168.1.25</span></p>
+              <p class="subtitle">Телеметрия, запущенные сайты и контейнеры</p>
             </div>
             <button class="btn btn-secondary" id="btnQuickSsh">Открыть SSH консоль</button>
           </div>
@@ -589,7 +589,7 @@
         <div class="form-row-2">
           <label class="field">
             <span>Хост / IP</span>
-            <input type="text" class="input mono" id="inpHost" value="192.168.1.25" required />
+            <input type="text" class="input mono" id="inpHost" placeholder="192.168.1.100" required />
           </label>
           <label class="field">
             <span>Порт</span>
@@ -598,7 +598,7 @@
         </div>
         <label class="field">
           <span>Пользователь</span>
-          <input type="text" class="input mono" id="inpUser" value="terminator" required />
+          <input type="text" class="input mono" id="inpUser" placeholder="root или имя пользователя" required />
         </label>
         <label class="field">
           <span>Пароль SSH (оставьте пустым, если вход по ключу)</span>

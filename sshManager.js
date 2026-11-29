@@ -11,9 +11,9 @@ class SSHManager {
     this.connecting = false;
     this.lastError = null;
     this.config = {
-      host: process.env.SSH_HOST || '192.168.1.25',
+      host: process.env.SSH_HOST || '',
       port: Number(process.env.SSH_PORT || 22),
-      username: process.env.SSH_USER || 'terminator',
+      username: process.env.SSH_USER || '',
     };
     this.authOpts = {};
   }

@@ -1,9 +1,9 @@
 const state = {
   connected: false,
   demoMode: false,
-  host: '192.168.1.25',
-  port: 22,
-  username: 'terminator',
+  host: localStorage.getItem('tp_host') || '',
+  port: Number(localStorage.getItem('tp_port')) || 22,
+  username: localStorage.getItem('tp_user') || '',
   availableKeys: [],
   telemetry: null,
   livePolling: true,
@@ -55,11 +55,11 @@ const DEMO_DATA = {
     dockerVersion: 'Docker version 27.3.1',
   },
   sites: [
-    { name: 'portainer.local', url: 'https://192.168.1.25:9443', fallbackUrl: 'https://192.168.1.25:9443', port: 9443, protocol: 'https', source: 'docker', target: 'portainer (→ :9443)', ssl: true },
-    { name: 'grafana.home', url: 'http://192.168.1.25:3000', fallbackUrl: 'http://192.168.1.25:3000', port: 3000, protocol: 'http', source: 'nginx', target: 'http://127.0.0.1:3000', ssl: false },
-    { name: 'gitea.home', url: 'http://192.168.1.25:3001', fallbackUrl: 'http://192.168.1.25:3001', port: 3001, protocol: 'http', source: 'docker', target: 'gitea (→ :3000)', ssl: false },
-    { name: 'vaultwarden.home', url: 'https://vaultwarden.home', fallbackUrl: 'http://192.168.1.25:8088', port: 443, protocol: 'https', source: 'caddy', target: '127.0.0.1:8088', ssl: true },
-    { name: 'jellyfin', url: 'http://192.168.1.25:8096', fallbackUrl: 'http://192.168.1.25:8096', port: 8096, protocol: 'http', source: 'port', target: 'process: jellyfin', ssl: false },
+    { name: 'portainer.local', url: 'https://192.168.1.100:9443', fallbackUrl: 'https://192.168.1.100:9443', port: 9443, protocol: 'https', source: 'docker', target: 'portainer (→ :9443)', ssl: true },
+    { name: 'grafana.home', url: 'http://192.168.1.100:3000', fallbackUrl: 'http://192.168.1.100:3000', port: 3000, protocol: 'http', source: 'nginx', target: 'http://127.0.0.1:3000', ssl: false },
+    { name: 'gitea.home', url: 'http://192.168.1.100:3001', fallbackUrl: 'http://192.168.1.100:3001', port: 3001, protocol: 'http', source: 'docker', target: 'gitea (→ :3000)', ssl: false },
+    { name: 'vaultwarden.home', url: 'https://vaultwarden.home', fallbackUrl: 'http://192.168.1.100:8088', port: 443, protocol: 'https', source: 'caddy', target: '127.0.0.1:8088', ssl: true },
+    { name: 'jellyfin', url: 'http://192.168.1.100:8096', fallbackUrl: 'http://192.168.1.100:8096', port: 8096, protocol: 'http', source: 'port', target: 'process: jellyfin', ssl: false },
   ],
   containers: [
     { id: 'a1b2c3d4e5f6', shortId: 'a1b2c3d4e5f6', name: 'nginx-proxy', image: 'nginx:1.27-alpine', state: 'running', status: 'Up 14 days', ports: '0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp', composeProject: 'infra', cpu: '0.42%', mem: '28MiB / 16GiB' },
@@ -135,7 +135,8 @@ function updateConnectionUI() {
   const led = $('#connLed');
   const txt = $('#connStateText');
   const btn = $('#btnConnectModal');
-  $('#serverTargetLabel').textContent = `${state.username}@${state.host}`;
+  $('#serverTargetLabel').textContent =
+    state.host && state.username ? `${state.username}@${state.host}` : 'Сервер не выбран';
 
   led.classList.remove('ok', 'demo');
   if (state.connected) {
@@ -159,9 +160,9 @@ async function fetchStatus() {
   try {
     const data = await api('/api/status');
     state.connected = data.connected;
-    state.host = data.host;
-    state.port = data.port;
-    state.username = data.username;
+    if (data.host) state.host = data.host;
+    if (data.port) state.port = data.port;
+    if (data.username) state.username = data.username;
     state.availableKeys = data.availableKeys || [];
     $('#inpHost').value = state.host;
     $('#inpPort').value = state.port;
@@ -172,7 +173,7 @@ async function fetchStatus() {
         : 'Локальные SSH-ключи не найдены — используйте пароль';
     updateConnectionUI();
     await fetchPasswords();
-    if (!state.connected && state.autoConnect && state.availableKeys.length > 0) {
+    if (!state.connected && state.autoConnect && state.availableKeys.length > 0 && state.host && state.username) {
       try {
         const autoRes = await api('/api/connect', {
           method: 'POST',
@@ -952,6 +953,9 @@ $('#connectForm').addEventListener('submit', async (e) => {
     state.host = res.host;
     state.port = res.port;
     state.username = res.username;
+    localStorage.setItem('tp_host', state.host);
+    localStorage.setItem('tp_port', String(state.port));
+    localStorage.setItem('tp_user', state.username);
     $('#connectModal').classList.add('hidden');
     updateConnectionUI();
     toast(`Подключено к ${state.username}@${state.host}`);
@@ -992,6 +996,12 @@ $('#btnInstallSshKey').addEventListener('click', async () => {
       }),
     });
     state.connected = res.connected;
+    state.host = res.host;
+    state.port = res.port;
+    state.username = res.username;
+    localStorage.setItem('tp_host', state.host);
+    localStorage.setItem('tp_port', String(state.port));
+    localStorage.setItem('tp_user', state.username);
     state.availableKeys = res.availableKeys || [];
     $('#keyHint').textContent = `Ключ установлен! Найдены: ${state.availableKeys.join(', ')}`;
     $('#connectModal').classList.add('hidden');
