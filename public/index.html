@@ -510,9 +510,13 @@
 
             <div class="panel settings-card">
               <h2>О программе и обновления</h2>
-              <div class="meta-row"><span>Текущая версия</span><span class="mono" id="setVersionLabel">v1.2.3</span></div>
+              <div class="meta-row"><span>Текущая версия</span><span class="mono" id="setVersionLabel">v1.2.4</span></div>
               <div class="meta-row"><span>Репозиторий</span><a class="site-url mono" href="https://github.com/dz633187-star/terminator-panel" target="_blank" rel="noopener">GitHub</a></div>
               <div class="key-hint mono" id="setUpdateStatus">Нажмите «Проверить обновления»</div>
+              <div class="hidden" id="updateProgressWrap" style="display:flex;flex-direction:column;gap:6px">
+                <div class="meter-track"><div class="meter-fill" id="updateProgressBar" style="width:0%"></div></div>
+                <div class="metric-sub mono" id="updateProgressText">0%</div>
+              </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap">
                 <button class="btn btn-secondary" id="btnCheckUpdatesNow">Проверить обновления</button>
                 <button class="btn btn-primary hidden" id="btnInstallUpdateNow">Установить обновление</button>

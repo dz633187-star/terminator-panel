@@ -1704,26 +1704,57 @@ async function checkAppUpdate(manual = false) {
   }
 }
 
-async function runUpdateInstall(btn) {
-  const url = btn.dataset.url;
+async function runUpdateInstall() {
+  const topBtn = $('#btnUpdateApp');
+  const setBtn = $('#btnInstallUpdateNow');
+  const url = topBtn.dataset.url || setBtn.dataset.url;
   if (!url) return;
-  if (!confirm(`Скачать и запустить установщик обновления (${btn.textContent})?`)) return;
-  btn.disabled = true;
-  btn.textContent = 'Скачивание...';
+  if (!confirm(`Скачать и запустить установщик обновления (${topBtn.textContent})?`)) return;
+
+  topBtn.disabled = true;
+  setBtn.disabled = true;
+  $('#updateProgressWrap').classList.remove('hidden');
+
   try {
     await api('/api/app/update-install', {
       method: 'POST',
       body: JSON.stringify({ downloadUrl: url }),
     });
-    toast('Запуск установщика...');
+
+    const timer = setInterval(async () => {
+      try {
+        const p = await api('/api/app/update-progress');
+        if (p.status === 'downloading') {
+          const txt = `${p.percent}% (${p.downloadedMb} / ${p.totalMb || '?'} МБ)`;
+          topBtn.textContent = `Скачивание ${p.percent}%`;
+          setBtn.textContent = `Скачивание ${p.percent}%`;
+          $('#updateProgressBar').style.width = `${p.percent}%`;
+          $('#updateProgressText').textContent = `Скачивание обновления: ${txt}`;
+          $('#setUpdateStatus').textContent = `Скачивание: ${txt}`;
+        } else if (p.status === 'launching') {
+          clearInterval(timer);
+          $('#updateProgressBar').style.width = '100%';
+          $('#updateProgressText').textContent = '100% — запуск установщика...';
+          topBtn.textContent = 'Запуск...';
+          setBtn.textContent = 'Запуск...';
+          toast('Запуск установщика...');
+        } else if (p.status === 'error') {
+          clearInterval(timer);
+          toast(`Ошибка обновления: ${p.error}`, 'err');
+          topBtn.disabled = false;
+          setBtn.disabled = false;
+        }
+      } catch (_) {}
+    }, 300);
   } catch (err) {
     toast(`Ошибка обновления: ${err.message}`, 'err');
-    btn.disabled = false;
+    topBtn.disabled = false;
+    setBtn.disabled = false;
   }
 }
 
-$('#btnUpdateApp').addEventListener('click', () => runUpdateInstall($('#btnUpdateApp')));
-$('#btnInstallUpdateNow').addEventListener('click', () => runUpdateInstall($('#btnInstallUpdateNow')));
+$('#btnUpdateApp').addEventListener('click', runUpdateInstall);
+$('#btnInstallUpdateNow').addEventListener('click', runUpdateInstall);
 $('#btnCheckUpdatesNow').addEventListener('click', () => checkAppUpdate(true));
 
 // Init

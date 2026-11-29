@@ -31,6 +31,7 @@ namespace TerminatorSetup
         private Button btnBrowseImport;
         private CheckBox chkLaunch;
         private Label lblStatus;
+        private ProgressBar pbInstall;
         private Button btnInstall;
 
         public SetupForm()
@@ -138,13 +139,24 @@ namespace TerminatorSetup
             chkLaunch = new CheckBox { Text = "Запустить Terminator Panel после установки", Checked = true, Location = new Point(22, 268), AutoSize = true };
             Controls.Add(chkLaunch);
 
-            lblStatus = new Label { Text = "Готово к установке", ForeColor = muted, Location = new Point(22, 304), Size = new Size(465, 22) };
+            lblStatus = new Label { Text = "Готово к установке", ForeColor = muted, Location = new Point(22, 300), Size = new Size(465, 20) };
             Controls.Add(lblStatus);
+
+            pbInstall = new ProgressBar
+            {
+                Location = new Point(22, 324),
+                Size = new Size(463, 8),
+                Minimum = 0,
+                Maximum = 100,
+                Value = 0,
+                Style = ProgressBarStyle.Continuous
+            };
+            Controls.Add(pbInstall);
 
             btnInstall = new Button
             {
                 Text = "Установить",
-                Location = new Point(365, 336),
+                Location = new Point(365, 340),
                 Size = new Size(120, 32),
                 FlatStyle = FlatStyle.Flat,
                 BackColor = amber,
@@ -213,6 +225,8 @@ namespace TerminatorSetup
 
                 using (ZipArchive archive = ZipFile.OpenRead(tempZip))
                 {
+                    int totalEntries = archive.Entries.Count;
+                    int doneEntries = 0;
                     foreach (ZipArchiveEntry entry in archive.Entries)
                     {
                         string fullPath = Path.GetFullPath(Path.Combine(dest, entry.FullName));
@@ -225,8 +239,15 @@ namespace TerminatorSetup
                             Directory.CreateDirectory(Path.GetDirectoryName(fullPath));
                             entry.ExtractToFile(fullPath, true);
                         }
+                        doneEntries++;
+                        if (totalEntries > 0 && doneEntries % 25 == 0)
+                        {
+                            pbInstall.Value = Math.Min(90, (doneEntries * 90) / totalEntries);
+                            Application.DoEvents();
+                        }
                     }
                 }
+                pbInstall.Value = 95;
                 File.Delete(tempZip);
 
                 if (chkImport.Checked && File.Exists(txtImport.Text))
@@ -245,7 +266,7 @@ namespace TerminatorSetup
                     using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\TerminatorPanel"))
                     {
                         key.SetValue("DisplayName", "Terminator Panel");
-                        key.SetValue("DisplayVersion", "1.2.3");
+                        key.SetValue("DisplayVersion", "1.2.4");
                         key.SetValue("Publisher", "dz633187-star");
                         key.SetValue("InstallLocation", dest);
                         key.SetValue("DisplayIcon", Path.Combine(dest, "Terminator Panel.exe"));

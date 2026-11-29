@@ -94,25 +94,57 @@ app.get('/api/app/update-check', async (_req, res) => {
   }
 });
 
+let updateProgress = { status: 'idle', percent: 0, downloadedMb: 0, totalMb: 0, error: '' };
+
+app.get('/api/app/update-progress', (_req, res) => {
+  res.json({ ok: true, ...updateProgress });
+});
+
 app.post('/api/app/update-install', async (req, res) => {
   try {
     const { downloadUrl } = req.body || {};
     if (!downloadUrl || !String(downloadUrl).startsWith('https://github.com/')) {
       return res.status(400).json({ ok: false, error: 'Некорректная ссылка обновления' });
     }
+    if (updateProgress.status === 'downloading') {
+      return res.json({ ok: true, started: true });
+    }
+    updateProgress = { status: 'downloading', percent: 0, downloadedMb: 0, totalMb: 0, error: '' };
+    res.json({ ok: true, started: true });
+
     const os = require('os');
     const { spawn } = require('child_process');
     const tmpExe = path.join(os.tmpdir(), 'TerminatorPanel-Setup.exe');
     const resp = await fetch(downloadUrl, { headers: { 'User-Agent': 'TerminatorPanel' } });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const buf = Buffer.from(await resp.arrayBuffer());
-    fs.writeFileSync(tmpExe, buf);
+
+    const totalBytes = Number(resp.headers.get('content-length')) || 0;
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let received = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      received += value.length;
+      const pct = totalBytes > 0 ? Math.min(100, Math.round((received / totalBytes) * 100)) : 0;
+      updateProgress = {
+        status: 'downloading',
+        percent: pct,
+        downloadedMb: Number((received / (1024 * 1024)).toFixed(1)),
+        totalMb: Number((totalBytes / (1024 * 1024)).toFixed(1)),
+        error: '',
+      };
+    }
+
+    fs.writeFileSync(tmpExe, Buffer.concat(chunks));
+    updateProgress = { ...updateProgress, status: 'launching', percent: 100 };
 
     spawn('cmd.exe', ['/c', 'start', '', tmpExe], { detached: true, stdio: 'ignore' }).unref();
-    res.json({ ok: true });
-    setTimeout(() => process.exit(0), 600);
+    setTimeout(() => process.exit(0), 800);
   } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
+    updateProgress = { status: 'error', percent: 0, downloadedMb: 0, totalMb: 0, error: err.message };
   }
 });
 
