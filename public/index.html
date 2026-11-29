@@ -40,11 +40,11 @@
           <span class="tele-label">GPU</span>
           <span class="mono tele-val" id="topGpu">—</span>
         </div>
-        <div class="tele-chip hide-sm">
+        <div class="tele-chip hide-md">
           <span class="tele-label">Сеть</span>
           <span class="mono tele-val" id="topNet">—</span>
         </div>
-        <div class="tele-chip hide-sm">
+        <div class="tele-chip hide-md">
           <span class="tele-label">Аптайм</span>
           <span class="mono tele-val" id="topUptime">—</span>
         </div>
@@ -95,6 +95,10 @@
           <button class="nav-item" data-view="ssh">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
             <span>SSH Терминал</span>
+          </button>
+          <button class="nav-item" data-view="settings">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span>Настройки</span>
           </button>
         </nav>
 
@@ -451,6 +455,70 @@
                 <tr><td colspan="4" class="empty-cell">Подключитесь к серверу</td></tr>
               </tbody>
             </table>
+          </div>
+        </section>
+
+        <!-- View: Settings -->
+        <section class="view" id="view-settings">
+          <div class="view-header">
+            <div>
+              <h1>Настройки программы</h1>
+              <p class="subtitle">Оформление, интервал телеметрии, версия и проверка обновлений</p>
+            </div>
+            <button class="btn btn-ghost btn-sm" id="btnResetSettings">Сбросить оформление</button>
+          </div>
+
+          <div class="settings-grid">
+            <div class="panel settings-card">
+              <h2>Оформление</h2>
+              <label class="field">
+                <span>Тема интерфейса</span>
+                <select class="input" id="setTheme">
+                  <option value="dark">Тёмная (по умолчанию)</option>
+                  <option value="oled">Глубокий чёрный (OLED)</option>
+                  <option value="light">Светлая</option>
+                </select>
+              </label>
+              <div class="field">
+                <span>Основной цвет (акцент)</span>
+                <div class="swatch-row" id="accentSwatches">
+                  <button type="button" class="swatch" data-color="#F59E0B" style="background:#F59E0B" title="Янтарный"></button>
+                  <button type="button" class="swatch" data-color="#3B82F6" style="background:#3B82F6" title="Синий"></button>
+                  <button type="button" class="swatch" data-color="#10B981" style="background:#10B981" title="Изумрудный"></button>
+                  <button type="button" class="swatch" data-color="#8B5CF6" style="background:#8B5CF6" title="Фиолетовый"></button>
+                  <button type="button" class="swatch" data-color="#EF4444" style="background:#EF4444" title="Красный"></button>
+                  <input type="color" id="setAccentCustom" value="#F59E0B" title="Свой цвет" style="width:34px;height:28px;border:none;background:none;cursor:pointer" />
+                </div>
+              </div>
+            </div>
+
+            <div class="panel settings-card">
+              <h2>Телеметрия и подключение</h2>
+              <label class="field">
+                <span>Интервал обновления данных</span>
+                <select class="input" id="setPollInterval">
+                  <option value="1000">1 секунда</option>
+                  <option value="2000" selected>2 секунды (по умолчанию)</option>
+                  <option value="5000">5 секунд</option>
+                  <option value="10000">10 секунд</option>
+                </select>
+              </label>
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
+                <input type="checkbox" id="setAutoConnect" checked />
+                <span>Автоматически подключаться по SSH-ключу при запуске</span>
+              </label>
+            </div>
+
+            <div class="panel settings-card">
+              <h2>О программе и обновления</h2>
+              <div class="meta-row"><span>Текущая версия</span><span class="mono" id="setVersionLabel">v1.2.0</span></div>
+              <div class="meta-row"><span>Репозиторий</span><a class="site-url mono" href="https://github.com/dz633187-star/terminator-panel" target="_blank" rel="noopener">GitHub</a></div>
+              <div class="key-hint mono" id="setUpdateStatus">Нажмите «Проверить обновления»</div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <button class="btn btn-secondary" id="btnCheckUpdatesNow">Проверить обновления</button>
+                <button class="btn btn-primary hidden" id="btnInstallUpdateNow">Установить обновление</button>
+              </div>
+            </div>
           </div>
         </section>
 

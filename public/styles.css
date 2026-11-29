@@ -16,7 +16,34 @@
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
+[data-theme="oled"] {
+  --bg-canvas: #000000;
+  --bg-panel: #0a0b0e;
+  --bg-elevated: #14161c;
+  --border-hairline: #1f222a;
+  --border-strong: #2f3440;
+}
+
+[data-theme="light"] {
+  --bg-canvas: #f3f4f6;
+  --bg-panel: #ffffff;
+  --bg-elevated: #e5e7eb;
+  --border-hairline: #d1d5db;
+  --border-strong: #9ca3af;
+  --text-primary: #111827;
+  --text-muted: #4b5563;
+}
+
 * { box-sizing: border-box; }
+
+/* Hide jarring native scrollbars while preserving scroll */
+::-webkit-scrollbar {
+  width: 0px;
+  height: 0px;
+}
+* {
+  scrollbar-width: none;
+}
 
 html, body {
   margin: 0;
@@ -46,13 +73,14 @@ html, body {
 
 /* Top Instrument Bar */
 .topbar {
-  height: 52px;
+  min-height: 52px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 0 18px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 16px;
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border-hairline);
 }
@@ -60,7 +88,8 @@ html, body {
 .topbar-left {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
+  min-width: 0;
 }
 
 .server-badge {
@@ -103,7 +132,8 @@ html, body {
 .topbar-telemetry {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .tele-chip {
@@ -123,7 +153,8 @@ html, body {
 .topbar-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 /* Workspace */
@@ -878,6 +909,42 @@ h3 {
 }
 .toast.ok { border-left: 3px solid var(--status-ok); }
 .toast.err { border-left: 3px solid var(--status-bad); }
+
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 14px;
+}
+
+.settings-card {
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.swatch-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.swatch {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  border: 2px solid transparent;
+  cursor: pointer;
+}
+.swatch.active {
+  border-color: var(--text-primary);
+  transform: scale(1.08);
+}
+
+@media (max-width: 1180px) {
+  .topbar-telemetry .hide-md { display: none; }
+}
 
 @media (max-width: 1024px) {
   .metrics-grid { grid-template-columns: repeat(2, 1fr); }

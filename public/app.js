@@ -7,6 +7,10 @@ const state = {
   availableKeys: [],
   telemetry: null,
   livePolling: true,
+  pollIntervalMs: Number(localStorage.getItem('tp_poll_ms')) || 2000,
+  autoConnect: localStorage.getItem('tp_autoconnect') !== 'false',
+  theme: localStorage.getItem('tp_theme') || 'dark',
+  accentColor: localStorage.getItem('tp_accent') || '#F59E0B',
   telemetryTimer: null,
   telemetryBusy: false,
   lastNet: null,
@@ -168,7 +172,7 @@ async function fetchStatus() {
         : 'Локальные SSH-ключи не найдены — используйте пароль';
     updateConnectionUI();
     await fetchPasswords();
-    if (!state.connected && state.availableKeys.length > 0) {
+    if (!state.connected && state.autoConnect && state.availableKeys.length > 0) {
       try {
         const autoRes = await api('/api/connect', {
           method: 'POST',
@@ -215,7 +219,7 @@ function startLivePolling() {
     } finally {
       state.telemetryBusy = false;
     }
-  }, 2000);
+  }, state.pollIntervalMs);
 }
 
 function stopLivePolling() {
@@ -1394,23 +1398,93 @@ $('#passForm').addEventListener('submit', async (e) => {
   }
 });
 
-async function checkAppUpdate() {
+function applyAppearance() {
+  document.documentElement.setAttribute('data-theme', state.theme);
+  document.documentElement.style.setProperty('--accent-amber', state.accentColor);
+  $('#setTheme').value = state.theme;
+  $('#setAccentCustom').value = state.accentColor;
+  $('#setPollInterval').value = String(state.pollIntervalMs);
+  $('#setAutoConnect').checked = state.autoConnect;
+  $$('#accentSwatches .swatch').forEach((sw) => {
+    sw.classList.toggle('active', sw.dataset.color.toLowerCase() === state.accentColor.toLowerCase());
+  });
+}
+
+$('#setTheme').addEventListener('change', (e) => {
+  state.theme = e.target.value;
+  localStorage.setItem('tp_theme', state.theme);
+  applyAppearance();
+});
+
+$('#accentSwatches').addEventListener('click', (e) => {
+  const sw = e.target.closest('.swatch');
+  if (!sw) return;
+  state.accentColor = sw.dataset.color;
+  localStorage.setItem('tp_accent', state.accentColor);
+  applyAppearance();
+});
+
+$('#setAccentCustom').addEventListener('input', (e) => {
+  state.accentColor = e.target.value;
+  localStorage.setItem('tp_accent', state.accentColor);
+  applyAppearance();
+});
+
+$('#setPollInterval').addEventListener('change', (e) => {
+  state.pollIntervalMs = Number(e.target.value) || 2000;
+  localStorage.setItem('tp_poll_ms', String(state.pollIntervalMs));
+  if (state.connected || state.demoMode) startLivePolling();
+  toast(`Интервал обновления: ${state.pollIntervalMs / 1000} сек`);
+});
+
+$('#setAutoConnect').addEventListener('change', (e) => {
+  state.autoConnect = e.target.checked;
+  localStorage.setItem('tp_autoconnect', String(state.autoConnect));
+});
+
+$('#btnResetSettings').addEventListener('click', () => {
+  state.theme = 'dark';
+  state.accentColor = '#F59E0B';
+  state.pollIntervalMs = 2000;
+  state.autoConnect = true;
+  localStorage.removeItem('tp_theme');
+  localStorage.removeItem('tp_accent');
+  localStorage.removeItem('tp_poll_ms');
+  localStorage.removeItem('tp_autoconnect');
+  applyAppearance();
+  toast('Настройки сброшены');
+});
+
+async function checkAppUpdate(manual = false) {
+  const statusEl = $('#setUpdateStatus');
+  if (manual) statusEl.textContent = 'Проверка обновлений на GitHub...';
   try {
     const res = await api('/api/app/update-check');
     if (res.currentVersion) {
       $('#railVersion').textContent = `v${res.currentVersion}`;
+      $('#setVersionLabel').textContent = `v${res.currentVersion}`;
     }
     if (res.hasUpdate && res.downloadUrl) {
       const btn = $('#btnUpdateApp');
       btn.textContent = `Обновить до v${res.latestVersion}`;
       btn.dataset.url = res.downloadUrl;
       btn.classList.remove('hidden');
+
+      const btn2 = $('#btnInstallUpdateNow');
+      btn2.textContent = `Установить v${res.latestVersion}`;
+      btn2.dataset.url = res.downloadUrl;
+      btn2.classList.remove('hidden');
+      statusEl.textContent = `Доступна новая версия: v${res.latestVersion}`;
+    } else {
+      statusEl.textContent = `Установлена актуальная версия (v${res.currentVersion || '1.2.0'})`;
+      if (manual) toast('У вас последняя версия');
     }
-  } catch (_) {}
+  } catch (err) {
+    statusEl.textContent = 'Не удалось проверить обновления';
+  }
 }
 
-$('#btnUpdateApp').addEventListener('click', async () => {
-  const btn = $('#btnUpdateApp');
+async function runUpdateInstall(btn) {
   const url = btn.dataset.url;
   if (!url) return;
   if (!confirm(`Скачать и запустить установщик обновления (${btn.textContent})?`)) return;
@@ -1426,10 +1500,15 @@ $('#btnUpdateApp').addEventListener('click', async () => {
     toast(`Ошибка обновления: ${err.message}`, 'err');
     btn.disabled = false;
   }
-});
+}
+
+$('#btnUpdateApp').addEventListener('click', () => runUpdateInstall($('#btnUpdateApp')));
+$('#btnInstallUpdateNow').addEventListener('click', () => runUpdateInstall($('#btnInstallUpdateNow')));
+$('#btnCheckUpdatesNow').addEventListener('click', () => checkAppUpdate(true));
 
 // Init
+applyAppearance();
 populateSiteSelect();
 updateLiveButton();
 fetchStatus();
-checkAppUpdate();
+checkAppUpdate(false);
