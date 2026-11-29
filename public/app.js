@@ -139,6 +139,7 @@ function updateConnectionUI() {
     state.host && state.username ? `${state.username}@${state.host}` : 'Сервер не выбран';
 
   led.classList.remove('ok', 'demo');
+  if ($('#setDemoMode')) $('#setDemoMode').checked = state.demoMode;
   if (state.connected) {
     led.classList.add('ok');
     txt.textContent = 'Подключено';
@@ -1214,8 +1215,8 @@ $('#btnAlertBadge').addEventListener('click', () => {
   toast($('#btnAlertBadge').title || 'Нет предупреждений', 'err');
 });
 
-$('#btnDemo').addEventListener('click', () => {
-  state.demoMode = !state.demoMode;
+$('#setDemoMode').addEventListener('change', (e) => {
+  state.demoMode = e.target.checked;
   updateConnectionUI();
   if (state.demoMode) {
     startLivePolling();

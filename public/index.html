@@ -54,7 +54,6 @@
         <button class="btn btn-primary btn-sm hidden" id="btnUpdateApp">Обновить</button>
         <button class="btn btn-danger btn-sm hidden" id="btnAlertBadge" title="Нажмите, чтобы посмотреть детали">⚠ 0</button>
         <button class="btn btn-ghost" id="btnLiveToggle" title="Автообновление телеметрии каждые 2 сек">Live: ВКЛ</button>
-        <button class="btn btn-ghost" id="btnDemo" title="Показать интерфейс с тестовыми данными">Демо</button>
         <button class="btn btn-ghost" id="btnRefresh" title="Обновить данные">Обновить</button>
         <button class="btn btn-primary" id="btnConnectModal">Подключить SSH</button>
       </div>
@@ -506,6 +505,10 @@
               <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
                 <input type="checkbox" id="setAutoConnect" checked />
                 <span>Автоматически подключаться по SSH-ключу при запуске</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
+                <input type="checkbox" id="setDemoMode" />
+                <span>Демо-режим (тестовые данные без подключения к серверу)</span>
               </label>
             </div>
 

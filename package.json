@@ -1,6 +1,6 @@
 {
   "name": "terminator-dashboard",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Control panel for terminator@192.168.1.25 (SSH, Docker, Sites)",
   "main": "main.js",
   "scripts": {
