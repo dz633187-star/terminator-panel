@@ -20,6 +20,7 @@
           <span class="led" id="connLed"></span>
           <span class="mono server-target" id="serverTargetLabel">Сервер не выбран</span>
         </div>
+        <select class="input mono hidden" id="quickServerSelect" title="Быстрое переключение между сохранёнными серверами" style="padding:4px 8px;font-size:12px;max-width:210px"></select>
         <span class="conn-state" id="connStateText">Не подключено</span>
       </div>
 
@@ -316,11 +317,6 @@
               <h1>Пароли и доступы</h1>
               <p class="subtitle">Локальное хранилище логинов и паролей для сайтов сервера</p>
             </div>
-            <div style="display:flex;gap:8px;align-items:center">
-              <button class="btn btn-secondary btn-sm" id="btnExportPass">Экспорт JSON</button>
-              <button class="btn btn-secondary btn-sm" id="btnImportPass">Импорт JSON</button>
-              <input type="file" id="inpImportPass" accept=".json,application/json" class="hidden" />
-            </div>
           </div>
 
           <div class="panel pass-form-panel">
@@ -514,12 +510,32 @@
 
             <div class="panel settings-card">
               <h2>О программе и обновления</h2>
-              <div class="meta-row"><span>Текущая версия</span><span class="mono" id="setVersionLabel">v1.2.0</span></div>
+              <div class="meta-row"><span>Текущая версия</span><span class="mono" id="setVersionLabel">v1.2.3</span></div>
               <div class="meta-row"><span>Репозиторий</span><a class="site-url mono" href="https://github.com/dz633187-star/terminator-panel" target="_blank" rel="noopener">GitHub</a></div>
               <div class="key-hint mono" id="setUpdateStatus">Нажмите «Проверить обновления»</div>
               <div style="display:flex;gap:8px;flex-wrap:wrap">
                 <button class="btn btn-secondary" id="btnCheckUpdatesNow">Проверить обновления</button>
                 <button class="btn btn-primary hidden" id="btnInstallUpdateNow">Установить обновление</button>
+              </div>
+            </div>
+
+            <div class="panel settings-card">
+              <h2>Резервное копирование (Экспорт / Импорт)</h2>
+              <div class="field">
+                <span>Пароли сайтов (JSON)</span>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <button class="btn btn-secondary btn-sm" id="btnExportPass">Экспорт паролей</button>
+                  <button class="btn btn-secondary btn-sm" id="btnImportPass">Импорт паролей</button>
+                  <input type="file" id="inpImportPass" accept=".json,application/json" class="hidden" />
+                </div>
+              </div>
+              <div class="field">
+                <span>Сохранённые серверы (JSON)</span>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <button class="btn btn-secondary btn-sm" id="btnExportServers">Экспорт серверов</button>
+                  <button class="btn btn-secondary btn-sm" id="btnImportServers">Импорт серверов</button>
+                  <input type="file" id="inpImportServers" accept=".json,application/json" class="hidden" />
+                </div>
               </div>
             </div>
           </div>
@@ -589,6 +605,17 @@
         <button class="btn btn-ghost btn-sm" id="btnCloseModal">✕</button>
       </div>
       <form id="connectForm" class="modal-body">
+        <div class="field">
+          <span>Сохранённые серверы</span>
+          <div class="input-group">
+            <select class="input mono" id="savedServersSelect"></select>
+            <button type="button" class="btn btn-danger btn-sm" id="btnDeleteSavedServer" title="Удалить выбранный сервер">Удалить</button>
+          </div>
+        </div>
+        <label class="field">
+          <span>Название (необязательно)</span>
+          <input type="text" class="input" id="inpServerName" placeholder="Например: Домашний сервер" />
+        </label>
         <div class="form-row-2">
           <label class="field">
             <span>Хост / IP</span>
@@ -611,6 +638,7 @@
         <div class="error-box hidden" id="connectError"></div>
         <div class="modal-foot">
           <button type="button" class="btn btn-ghost" id="btnDisconnect" style="display:none">Отключиться</button>
+          <button type="button" class="btn btn-secondary" id="btnSaveServer">Сохранить</button>
           <button type="button" class="btn btn-secondary" id="btnInstallSshKey" title="Создать ключ и прописать на сервер для автовхода">Установить ключ</button>
           <button type="submit" class="btn btn-primary" id="btnDoConnect">Подключиться</button>
         </div>

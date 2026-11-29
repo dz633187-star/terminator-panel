@@ -9,6 +9,8 @@ const app = express();
 const DEFAULT_PORT = Number(process.env.PORT || 3080);
 const DATA_DIR = process.env.TERMINATOR_DATA_DIR || path.join(__dirname, 'data');
 const PASSWORDS_FILE = path.join(DATA_DIR, 'passwords.json');
+const SERVERS_FILE = path.join(DATA_DIR, 'servers.json');
+const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
@@ -18,20 +20,30 @@ app.use('/vendor/xterm-fit', express.static(path.join(__dirname, 'node_modules',
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
   if (!fs.existsSync(PASSWORDS_FILE)) fs.writeFileSync(PASSWORDS_FILE, '[]', 'utf8');
+  if (!fs.existsSync(SERVERS_FILE)) fs.writeFileSync(SERVERS_FILE, JSON.stringify({ activeId: null, items: [] }), 'utf8');
+  if (!fs.existsSync(SETTINGS_FILE)) fs.writeFileSync(SETTINGS_FILE, '{}', 'utf8');
 }
 
-function readPasswords() {
+function readJson(file, fallback) {
   ensureDataDir();
   try {
-    return JSON.parse(fs.readFileSync(PASSWORDS_FILE, 'utf8'));
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch {
-    return [];
+    return fallback;
   }
 }
 
-function writePasswords(items) {
+function writeJson(file, data) {
   ensureDataDir();
-  fs.writeFileSync(PASSWORDS_FILE, JSON.stringify(items, null, 2), 'utf8');
+  fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf8');
+}
+
+function readPasswords() {
+  return readJson(PASSWORDS_FILE, []);
+}
+
+function writePasswords(items) {
+  writeJson(PASSWORDS_FILE, items);
 }
 
 function handleApiError(res, err) {
@@ -732,6 +744,104 @@ app.post('/api/passwords/import', (req, res) => {
   }
   writePasswords(existing);
   res.json({ ok: true, added, total: existing.length, items: existing });
+});
+
+// --- Saved Servers API ---
+app.get('/api/servers', (_req, res) => {
+  const data = readJson(SERVERS_FILE, { activeId: null, items: [] });
+  res.json({ ok: true, activeId: data.activeId || null, items: Array.isArray(data.items) ? data.items : [] });
+});
+
+app.post('/api/servers', (req, res) => {
+  const { id, name, host, port, username, password, setActive = true } = req.body || {};
+  if (!host || !username) {
+    return res.status(400).json({ ok: false, error: 'Укажите хост/IP и пользователя' });
+  }
+  const data = readJson(SERVERS_FILE, { activeId: null, items: [] });
+  if (!Array.isArray(data.items)) data.items = [];
+  const cleanHost = String(host).trim();
+  const cleanPort = Number(port) || 22;
+  const cleanUser = String(username).trim();
+  const cleanName = String(name || `${cleanUser}@${cleanHost}`).trim();
+
+  let item = id ? data.items.find((s) => s.id === id) : data.items.find((s) => s.host === cleanHost && s.port === cleanPort && s.username === cleanUser);
+  if (item) {
+    item.name = cleanName;
+    item.host = cleanHost;
+    item.port = cleanPort;
+    item.username = cleanUser;
+    if (password !== undefined && password !== '') item.password = String(password);
+    item.updatedAt = new Date().toISOString();
+  } else {
+    item = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      name: cleanName,
+      host: cleanHost,
+      port: cleanPort,
+      username: cleanUser,
+      password: password ? String(password) : '',
+      updatedAt: new Date().toISOString(),
+    };
+    data.items.unshift(item);
+  }
+  if (setActive) data.activeId = item.id;
+  writeJson(SERVERS_FILE, data);
+  res.json({ ok: true, item, activeId: data.activeId, items: data.items });
+});
+
+app.delete('/api/servers/:id', (req, res) => {
+  const data = readJson(SERVERS_FILE, { activeId: null, items: [] });
+  data.items = (data.items || []).filter((s) => s.id !== req.params.id);
+  if (data.activeId === req.params.id) {
+    data.activeId = data.items[0]?.id || null;
+  }
+  writeJson(SERVERS_FILE, data);
+  res.json({ ok: true, activeId: data.activeId, items: data.items });
+});
+
+app.post('/api/servers/import', (req, res) => {
+  const incoming = Array.isArray(req.body?.items) ? req.body.items : [];
+  if (incoming.length === 0) {
+    return res.status(400).json({ ok: false, error: 'Файл не содержит серверов' });
+  }
+  const data = readJson(SERVERS_FILE, { activeId: null, items: [] });
+  if (!Array.isArray(data.items)) data.items = [];
+  const seen = new Set(data.items.map((s) => `${s.host}|${s.port}|${s.username}`));
+  let added = 0;
+  for (const raw of incoming) {
+    if (!raw?.host || !raw?.username) continue;
+    const h = String(raw.host).trim();
+    const p = Number(raw.port) || 22;
+    const u = String(raw.username).trim();
+    const key = `${h}|${p}|${u}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    data.items.push({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      name: String(raw.name || `${u}@${h}`).trim(),
+      host: h,
+      port: p,
+      username: u,
+      password: raw.password ? String(raw.password) : '',
+      updatedAt: raw.updatedAt || new Date().toISOString(),
+    });
+    added++;
+  }
+  if (!data.activeId && data.items.length > 0) data.activeId = data.items[0].id;
+  writeJson(SERVERS_FILE, data);
+  res.json({ ok: true, added, total: data.items.length, activeId: data.activeId, items: data.items });
+});
+
+// --- App Settings API ---
+app.get('/api/settings', (_req, res) => {
+  res.json({ ok: true, settings: readJson(SETTINGS_FILE, {}) });
+});
+
+app.post('/api/settings', (req, res) => {
+  const current = readJson(SETTINGS_FILE, {});
+  const updated = { ...current, ...(req.body || {}) };
+  writeJson(SETTINGS_FILE, updated);
+  res.json({ ok: true, settings: updated });
 });
 
 // --- SFTP File Manager ---

@@ -245,7 +245,7 @@ namespace TerminatorSetup
                     using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\TerminatorPanel"))
                     {
                         key.SetValue("DisplayName", "Terminator Panel");
-                        key.SetValue("DisplayVersion", "1.2.2");
+                        key.SetValue("DisplayVersion", "1.2.3");
                         key.SetValue("Publisher", "dz633187-star");
                         key.SetValue("InstallLocation", dest);
                         key.SetValue("DisplayIcon", Path.Combine(dest, "Terminator Panel.exe"));

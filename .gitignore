@@ -2,6 +2,6 @@ node_modules/
 electron/
 .webview2/
 .app-profile/
-data/passwords.json
+data/*.json
 dist/
 *.log

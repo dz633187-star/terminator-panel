@@ -1,16 +1,18 @@
 const state = {
   connected: false,
   demoMode: false,
-  host: localStorage.getItem('tp_host') || '',
-  port: Number(localStorage.getItem('tp_port')) || 22,
-  username: localStorage.getItem('tp_user') || '',
+  host: '',
+  port: 22,
+  username: '',
+  servers: [],
+  activeServerId: null,
   availableKeys: [],
   telemetry: null,
   livePolling: true,
-  pollIntervalMs: Number(localStorage.getItem('tp_poll_ms')) || 2000,
-  autoConnect: localStorage.getItem('tp_autoconnect') !== 'false',
-  theme: localStorage.getItem('tp_theme') || 'dark',
-  accentColor: localStorage.getItem('tp_accent') || '#F59E0B',
+  pollIntervalMs: 2000,
+  autoConnect: true,
+  theme: 'dark',
+  accentColor: '#F59E0B',
   telemetryTimer: null,
   telemetryBusy: false,
   lastNet: null,
@@ -157,33 +159,133 @@ function updateConnectionUI() {
   }
 }
 
+async function loadAppSettings() {
+  try {
+    const res = await api('/api/settings');
+    const s = res.settings || {};
+    if (s.theme) state.theme = s.theme;
+    if (s.accentColor) state.accentColor = s.accentColor;
+    if (s.pollIntervalMs) state.pollIntervalMs = Number(s.pollIntervalMs) || 2000;
+    if (typeof s.autoConnect === 'boolean') state.autoConnect = s.autoConnect;
+    applyAppearance();
+  } catch (_) {}
+}
+
+async function saveAppSettings() {
+  try {
+    await api('/api/settings', {
+      method: 'POST',
+      body: JSON.stringify({
+        theme: state.theme,
+        accentColor: state.accentColor,
+        pollIntervalMs: state.pollIntervalMs,
+        autoConnect: state.autoConnect,
+      }),
+    });
+  } catch (_) {}
+}
+
+function renderSavedServers() {
+  const modalSel = $('#savedServersSelect');
+  const quickSel = $('#quickServerSelect');
+
+  const modalOpts = ['<option value="">+ Новый сервер</option>'];
+  for (const s of state.servers) {
+    modalOpts.push(`<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)} (${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port})</option>`);
+  }
+  modalSel.innerHTML = modalOpts.join('');
+  if (state.activeServerId && state.servers.some((s) => s.id === state.activeServerId)) {
+    modalSel.value = state.activeServerId;
+  }
+  $('#btnDeleteSavedServer').disabled = !modalSel.value;
+
+  if (state.servers.length > 0) {
+    quickSel.innerHTML = state.servers
+      .map((s) => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)}</option>`)
+      .join('');
+    if (state.activeServerId && state.servers.some((s) => s.id === state.activeServerId)) {
+      quickSel.value = state.activeServerId;
+    }
+    quickSel.classList.remove('hidden');
+  } else {
+    quickSel.classList.add('hidden');
+  }
+}
+
+function fillServerForm(srv) {
+  if (!srv) {
+    $('#inpServerName').value = '';
+    $('#inpHost').value = '';
+    $('#inpPort').value = 22;
+    $('#inpUser').value = '';
+    $('#inpPass').value = '';
+    return;
+  }
+  $('#inpServerName').value = srv.name || '';
+  $('#inpHost').value = srv.host || '';
+  $('#inpPort').value = srv.port || 22;
+  $('#inpUser').value = srv.username || '';
+  $('#inpPass').value = srv.password || '';
+}
+
+async function loadSavedServers() {
+  try {
+    const res = await api('/api/servers');
+    state.servers = res.items || [];
+    state.activeServerId = res.activeId || state.servers[0]?.id || null;
+    renderSavedServers();
+    const active = state.servers.find((s) => s.id === state.activeServerId);
+    if (active) {
+      state.host = active.host;
+      state.port = active.port;
+      state.username = active.username;
+      fillServerForm(active);
+    }
+  } catch (_) {}
+}
+
 async function fetchStatus() {
   try {
+    await loadAppSettings();
+    await loadSavedServers();
     const data = await api('/api/status');
     state.connected = data.connected;
-    if (data.host) state.host = data.host;
-    if (data.port) state.port = data.port;
-    if (data.username) state.username = data.username;
+    if (data.connected) {
+      if (data.host) state.host = data.host;
+      if (data.port) state.port = data.port;
+      if (data.username) state.username = data.username;
+    }
     state.availableKeys = data.availableKeys || [];
-    $('#inpHost').value = state.host;
-    $('#inpPort').value = state.port;
-    $('#inpUser').value = state.username;
+    if (!state.servers.length) {
+      $('#inpHost').value = state.host;
+      $('#inpPort').value = state.port;
+      $('#inpUser').value = state.username;
+    }
     $('#keyHint').textContent =
       state.availableKeys.length > 0
         ? `Найдены ключи в ~/.ssh/: ${state.availableKeys.join(', ')}`
         : 'Локальные SSH-ключи не найдены — используйте пароль';
     updateConnectionUI();
     await fetchPasswords();
-    if (!state.connected && state.autoConnect && state.availableKeys.length > 0 && state.host && state.username) {
-      try {
-        const autoRes = await api('/api/connect', {
-          method: 'POST',
-          body: JSON.stringify({ host: state.host, port: state.port, username: state.username, useKey: true }),
-        });
-        state.connected = autoRes.connected;
-        updateConnectionUI();
-        if (state.connected) toast(`Автоподключение к ${state.username}@${state.host}`);
-      } catch (_) {}
+    if (!state.connected && state.autoConnect && state.host && state.username) {
+      const active = state.servers.find((s) => s.id === state.activeServerId);
+      if (state.availableKeys.length > 0 || active?.password) {
+        try {
+          const autoRes = await api('/api/connect', {
+            method: 'POST',
+            body: JSON.stringify({
+              host: state.host,
+              port: state.port,
+              username: state.username,
+              password: active?.password || '',
+              useKey: true,
+            }),
+          });
+          state.connected = autoRes.connected;
+          updateConnectionUI();
+          if (state.connected) toast(`Автоподключение к ${state.username}@${state.host}`);
+        } catch (_) {}
+      }
     }
     if (state.connected) {
       startLivePolling();
@@ -954,9 +1056,6 @@ $('#connectForm').addEventListener('submit', async (e) => {
     state.host = res.host;
     state.port = res.port;
     state.username = res.username;
-    localStorage.setItem('tp_host', state.host);
-    localStorage.setItem('tp_port', String(state.port));
-    localStorage.setItem('tp_user', state.username);
     $('#connectModal').classList.add('hidden');
     updateConnectionUI();
     toast(`Подключено к ${state.username}@${state.host}`);
@@ -1000,9 +1099,6 @@ $('#btnInstallSshKey').addEventListener('click', async () => {
     state.host = res.host;
     state.port = res.port;
     state.username = res.username;
-    localStorage.setItem('tp_host', state.host);
-    localStorage.setItem('tp_port', String(state.port));
-    localStorage.setItem('tp_user', state.username);
     state.availableKeys = res.availableKeys || [];
     $('#keyHint').textContent = `Ключ установлен! Найдены: ${state.availableKeys.join(', ')}`;
     $('#connectModal').classList.add('hidden');
@@ -1421,9 +1517,125 @@ function applyAppearance() {
   });
 }
 
+$('#savedServersSelect').addEventListener('change', (e) => {
+  const id = e.target.value;
+  $('#btnDeleteSavedServer').disabled = !id;
+  const srv = state.servers.find((s) => s.id === id);
+  fillServerForm(srv || null);
+});
+
+$('#btnSaveServer').addEventListener('click', async () => {
+  const host = $('#inpHost').value.trim();
+  const port = Number($('#inpPort').value) || 22;
+  const username = $('#inpUser').value.trim();
+  const password = $('#inpPass').value;
+  const name = $('#inpServerName').value.trim();
+  const id = $('#savedServersSelect').value || undefined;
+  if (!host || !username) return toast('Укажите хост и пользователя', 'err');
+  try {
+    const res = await api('/api/servers', {
+      method: 'POST',
+      body: JSON.stringify({ id, name, host, port, username, password, setActive: true }),
+    });
+    state.servers = res.items || [];
+    state.activeServerId = res.activeId;
+    state.host = host;
+    state.port = port;
+    state.username = username;
+    renderSavedServers();
+    updateConnectionUI();
+    toast(`Сервер сохранён: ${res.item.name}`);
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+});
+
+$('#btnDeleteSavedServer').addEventListener('click', async () => {
+  const id = $('#savedServersSelect').value;
+  if (!id) return;
+  if (!confirm('Удалить выбранный сервер из сохранённых?')) return;
+  try {
+    const res = await api(`/api/servers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    state.servers = res.items || [];
+    state.activeServerId = res.activeId;
+    renderSavedServers();
+    const active = state.servers.find((s) => s.id === state.activeServerId);
+    fillServerForm(active || null);
+    toast('Сервер удалён');
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+});
+
+$('#quickServerSelect').addEventListener('change', async (e) => {
+  const srv = state.servers.find((s) => s.id === e.target.value);
+  if (!srv) return;
+  state.activeServerId = srv.id;
+  state.host = srv.host;
+  state.port = srv.port;
+  state.username = srv.username;
+  fillServerForm(srv);
+  renderSavedServers();
+  updateConnectionUI();
+  toast(`Переключение на ${srv.name}...`);
+  try {
+    const res = await api('/api/connect', {
+      method: 'POST',
+      body: JSON.stringify({
+        host: srv.host,
+        port: srv.port,
+        username: srv.username,
+        password: srv.password || '',
+        useKey: true,
+      }),
+    });
+    state.connected = res.connected;
+    state.demoMode = false;
+    updateConnectionUI();
+    startLivePolling();
+    await refreshAll();
+    toast(`Подключено к ${srv.username}@${srv.host}`);
+  } catch (err) {
+    toast(`Не удалось подключиться: ${err.message}`, 'err');
+  }
+});
+
+$('#btnExportServers').addEventListener('click', () => {
+  const blob = new Blob([JSON.stringify(state.servers, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `terminator-servers-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+  toast('Серверы экспортированы в JSON');
+});
+
+$('#btnImportServers').addEventListener('click', () => $('#inpImportServers').click());
+
+$('#inpImportServers').addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const items = Array.isArray(parsed) ? parsed : parsed.items;
+    const res = await api('/api/servers/import', {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    });
+    state.servers = res.items || [];
+    state.activeServerId = res.activeId;
+    renderSavedServers();
+    toast(`Импортировано серверов: ${res.added} (всего ${res.total})`);
+  } catch (err) {
+    toast(`Ошибка импорта серверов: ${err.message}`, 'err');
+  }
+});
+
 $('#setTheme').addEventListener('change', (e) => {
   state.theme = e.target.value;
-  localStorage.setItem('tp_theme', state.theme);
+  saveAppSettings();
   applyAppearance();
 });
 
@@ -1431,26 +1643,26 @@ $('#accentSwatches').addEventListener('click', (e) => {
   const sw = e.target.closest('.swatch');
   if (!sw) return;
   state.accentColor = sw.dataset.color;
-  localStorage.setItem('tp_accent', state.accentColor);
+  saveAppSettings();
   applyAppearance();
 });
 
 $('#setAccentCustom').addEventListener('input', (e) => {
   state.accentColor = e.target.value;
-  localStorage.setItem('tp_accent', state.accentColor);
+  saveAppSettings();
   applyAppearance();
 });
 
 $('#setPollInterval').addEventListener('change', (e) => {
   state.pollIntervalMs = Number(e.target.value) || 2000;
-  localStorage.setItem('tp_poll_ms', String(state.pollIntervalMs));
+  saveAppSettings();
   if (state.connected || state.demoMode) startLivePolling();
   toast(`Интервал обновления: ${state.pollIntervalMs / 1000} сек`);
 });
 
 $('#setAutoConnect').addEventListener('change', (e) => {
   state.autoConnect = e.target.checked;
-  localStorage.setItem('tp_autoconnect', String(state.autoConnect));
+  saveAppSettings();
 });
 
 $('#btnResetSettings').addEventListener('click', () => {
@@ -1458,10 +1670,7 @@ $('#btnResetSettings').addEventListener('click', () => {
   state.accentColor = '#F59E0B';
   state.pollIntervalMs = 2000;
   state.autoConnect = true;
-  localStorage.removeItem('tp_theme');
-  localStorage.removeItem('tp_accent');
-  localStorage.removeItem('tp_poll_ms');
-  localStorage.removeItem('tp_autoconnect');
+  saveAppSettings();
   applyAppearance();
   toast('Настройки сброшены');
 });
