@@ -93,9 +93,14 @@ function toast(msg, type = 'ok') {
 }
 
 async function api(url, opts = {}) {
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Session-Id': state.activeDeviceTabId || 'default',
+    ...(opts.headers || {}),
+  };
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json' },
     ...opts,
+    headers,
   });
   const data = await res.json();
   if (!res.ok || data.ok === false) {
@@ -122,11 +127,12 @@ function switchView(viewName) {
     loadServices();
   }
   if (viewName === 'ssh') {
-    if (state.termTabs.length === 0) {
+    const devTerms = state.termTabs.filter((t) => t.deviceTabId === state.activeDeviceTabId);
+    if (devTerms.length === 0) {
       createTerminalTab();
     } else {
-      const active = state.termTabs.find((t) => t.id === state.activeTermId);
-      if (active) setTimeout(() => active.fitAddon.fit(), 40);
+      const active = devTerms.find((t) => t.id === state.activeTermId) || devTerms[0];
+      activateTerminalTab(active.id);
     }
   }
 }
@@ -213,7 +219,7 @@ function renderDeviceTabs() {
   list.innerHTML = state.deviceTabs
     .map((t) => {
       const isActive = t.id === state.activeDeviceTabId;
-      const isConn = isActive && state.connected;
+      const isConn = isActive ? state.connected : Boolean(t.connected);
       return `
       <div class="device-tab ${isActive ? 'active' : ''}" data-dtab="${escapeHtml(t.id)}" title="${escapeHtml(t.host ? `${t.username}@${t.host}:${t.port}` : 'Новая вкладка')}">
         <span class="device-tab-dot ${isConn ? 'ok' : ''}"></span>
@@ -224,10 +230,27 @@ function renderDeviceTabs() {
     .join('');
 }
 
+function saveCurrentTabSnapshot() {
+  const cur = state.deviceTabs.find((t) => t.id === state.activeDeviceTabId);
+  if (!cur) return;
+  cur.connected = state.connected;
+  cur.telemetry = state.telemetry;
+  cur.sites = state.sites;
+  cur.siteChecks = state.siteChecks;
+  cur.containers = state.containers;
+  cur.images = state.images;
+  cur.services = state.services;
+  cur.sftpPath = state.sftpPath;
+  cur.sftpItems = state.sftpItems;
+  cur.history = state.history;
+  cur.lastNet = state.lastNet;
+  cur.activeTermId = state.activeTermId;
+}
+
 function syncActiveDeviceTab(srv) {
   let tab = state.deviceTabs.find((t) => t.id === state.activeDeviceTabId);
   if (!tab) {
-    tab = { id: `dev-${++state.deviceTabCounter}`, serverId: null, title: 'Новая вкладка', host: '', port: 22, username: '', password: '' };
+    tab = { id: `dev-${++state.deviceTabCounter}`, serverId: null, title: 'Новая вкладка', host: '', port: 22, username: '', password: '', connected: false };
     state.deviceTabs.push(tab);
     state.activeDeviceTabId = tab.id;
   }
@@ -238,6 +261,7 @@ function syncActiveDeviceTab(srv) {
     tab.username = srv.username || '';
     tab.password = srv.password !== undefined ? srv.password : tab.password;
     tab.title = srv.name || (tab.host ? `${tab.username}@${tab.host}` : 'Новая вкладка');
+    tab.connected = state.connected;
   }
   renderDeviceTabs();
 }
@@ -247,29 +271,51 @@ async function switchDeviceTab(tabId) {
   const tab = state.deviceTabs.find((t) => t.id === tabId);
   if (!tab) return;
 
+  saveCurrentTabSnapshot();
+  stopLivePolling();
+
   state.activeDeviceTabId = tab.id;
   state.activeServerId = tab.serverId || null;
   state.host = tab.host || '';
   state.port = tab.port || 22;
   state.username = tab.username || '';
 
-  // Reset current telemetry/lists for the newly focused device tab
-  state.telemetry = null;
-  state.sites = [];
-  state.containers = [];
-  state.images = [];
-  state.services = [];
-  state.history = { cpu: [], ram: [], gpu: [], net: [] };
-  state.lastNet = null;
-  stopLivePolling();
+  // Restore target tab snapshot (keeps existing SSH session & terminals alive!)
+  state.connected = Boolean(tab.connected);
+  state.telemetry = tab.telemetry || null;
+  state.sites = tab.sites || [];
+  state.siteChecks = tab.siteChecks || {};
+  state.containers = tab.containers || [];
+  state.images = tab.images || [];
+  state.services = tab.services || [];
+  state.sftpPath = tab.sftpPath || (tab.username ? `/home/${tab.username}` : '/');
+  state.sftpItems = tab.sftpItems || [];
+  state.history = tab.history || { cpu: [], ram: [], gpu: [], net: [] };
+  state.lastNet = tab.lastNet || null;
 
   fillServerForm(tab.host ? tab : null);
   renderSavedServers();
   updateConnectionUI();
   renderAll();
 
+  // Restore terminal tabs for this device tab
+  const devTerms = state.termTabs.filter((t) => t.deviceTabId === tab.id);
+  if (devTerms.length > 0) {
+    const targetTerm = devTerms.find((t) => t.id === tab.activeTermId) || devTerms[0];
+    activateTerminalTab(targetTerm.id);
+  } else {
+    state.activeTermId = null;
+    renderTermTabs();
+    state.termTabs.forEach((t) => t.pane.classList.remove('active'));
+  }
+
+  if (state.connected) {
+    startLivePolling();
+    return;
+  }
+
   if (tab.host && tab.username) {
-    toast(`Переключение на ${tab.title}...`);
+    toast(`Подключение к ${tab.title}...`);
     try {
       const res = await api('/api/connect', {
         method: 'POST',
@@ -282,6 +328,7 @@ async function switchDeviceTab(tabId) {
         }),
       });
       state.connected = res.connected;
+      tab.connected = res.connected;
       state.demoMode = false;
       updateConnectionUI();
       renderDeviceTabs();
@@ -290,6 +337,7 @@ async function switchDeviceTab(tabId) {
       toast(`Подключено к ${tab.username}@${tab.host}`);
     } catch (err) {
       state.connected = false;
+      tab.connected = false;
       updateConnectionUI();
       renderDeviceTabs();
       toast(`Не удалось подключиться: ${err.message}`, 'err');
@@ -305,6 +353,15 @@ function closeDeviceTab(tabId) {
   if (state.deviceTabs.length <= 1) return;
   const idx = state.deviceTabs.findIndex((t) => t.id === tabId);
   if (idx === -1) return;
+
+  // Close only this device's terminal tabs & SSH session
+  const toClose = state.termTabs.filter((t) => t.deviceTabId === tabId);
+  toClose.forEach((t) => closeTerminalTab(t.id));
+  fetch('/api/disconnect', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Session-Id': tabId },
+  }).catch(() => {});
+
   state.deviceTabs.splice(idx, 1);
   if (state.activeDeviceTabId === tabId) {
     const nextTab = state.deviceTabs[Math.max(0, idx - 1)];
@@ -919,7 +976,7 @@ $('#btnStreamLogs').addEventListener('click', () => {
   }
   if (!state.connected || !state.currentLogsId) return toast('Нет подключения к серверу', 'err');
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const ws = new WebSocket(`${proto}://${location.host}/ws/logs?id=${encodeURIComponent(state.currentLogsId)}`);
+  const ws = new WebSocket(`${proto}://${location.host}/ws/logs?id=${encodeURIComponent(state.currentLogsId)}&sessionId=${encodeURIComponent(state.activeDeviceTabId || 'default')}`);
   state.logsWs = ws;
   const out = $('#logsContent');
   out.textContent = '';
@@ -1041,7 +1098,7 @@ function createTerminalTab(title, initialCmd = '') {
   term.loadAddon(fitAddon);
   term.open(pane);
 
-  const tabObj = { id, label, term, fitAddon, ws: null, pane };
+  const tabObj = { id, deviceTabId: state.activeDeviceTabId, label, term, fitAddon, ws: null, pane };
   state.termTabs.push(tabObj);
   activateTerminalTab(id);
 
@@ -1059,7 +1116,7 @@ function connectTerminalWs(tabObj, initialCmd = '') {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const cols = tabObj.term.cols || 100;
   const rows = tabObj.term.rows || 30;
-  const qs = new URLSearchParams({ cols, rows, cmd: initialCmd });
+  const qs = new URLSearchParams({ cols, rows, cmd: initialCmd, sessionId: tabObj.deviceTabId || 'default' });
   const ws = new WebSocket(`${proto}://${location.host}/ws/ssh?${qs.toString()}`);
   tabObj.ws = ws;
 
@@ -1114,7 +1171,8 @@ function closeTerminalTab(id) {
 }
 
 function renderTermTabs() {
-  $('#termTabs').innerHTML = state.termTabs
+  const devTerms = state.termTabs.filter((t) => t.deviceTabId === state.activeDeviceTabId);
+  $('#termTabs').innerHTML = devTerms
     .map(
       (t) => `
     <div class="term-tab ${t.id === state.activeTermId ? 'active' : ''}" data-tid="${t.id}">
@@ -1292,7 +1350,7 @@ function renderSftp() {
             ${
               !isDir
                 ? `<button class="btn btn-secondary btn-sm" onclick="openSftpFile('${escapeHtml(fullPath)}')">Редактор</button>
-                   <a class="btn btn-ghost btn-sm" href="/api/sftp/download?path=${encodeURIComponent(fullPath)}">Скачать</a>`
+                   <a class="btn btn-ghost btn-sm" href="/api/sftp/download?path=${encodeURIComponent(fullPath)}&sessionId=${encodeURIComponent(state.activeDeviceTabId || 'default')}">Скачать</a>`
                 : ''
             }
             <button class="btn btn-danger btn-sm" onclick="deleteSftpItem('${escapeHtml(fullPath)}','${item.type}','${escapeHtml(item.name)}')">Удалить</button>

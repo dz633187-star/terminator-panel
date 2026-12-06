@@ -148,28 +148,35 @@ app.post('/api/app/update-install', async (req, res) => {
   }
 });
 
+function getSessionId(req) {
+  return String(req.headers['x-session-id'] || req.query?.sessionId || req.body?.sessionId || 'default');
+}
+
 // --- Connection endpoints ---
-app.get('/api/status', (_req, res) => {
-  res.json({ ok: true, ...ssh.getStatus() });
+app.get('/api/status', (req, res) => {
+  res.json({ ok: true, ...ssh.getStatus(getSessionId(req)) });
 });
 
 app.post('/api/connect', async (req, res) => {
+  const sessionId = getSessionId(req);
   try {
-    const status = await ssh.connect(req.body || {});
+    const status = await ssh.connect({ ...(req.body || {}), sessionId });
     res.json({ ok: true, ...status });
   } catch (err) {
-    res.status(400).json({ ok: false, error: err.message || 'Не удалось подключиться по SSH', ...ssh.getStatus() });
+    res.status(400).json({ ok: false, error: err.message || 'Не удалось подключиться по SSH', ...ssh.getStatus(sessionId) });
   }
 });
 
-app.post('/api/disconnect', (_req, res) => {
-  ssh.disconnect();
-  res.json({ ok: true, ...ssh.getStatus() });
+app.post('/api/disconnect', (req, res) => {
+  const sessionId = getSessionId(req);
+  ssh.disconnect(sessionId);
+  res.json({ ok: true, ...ssh.getStatus(sessionId) });
 });
 
 app.post('/api/setup-ssh-key', async (req, res) => {
+  const sessionId = getSessionId(req);
   try {
-    const status = await ssh.installPublicKey(req.body || {});
+    const status = await ssh.installPublicKey({ ...(req.body || {}), sessionId });
     res.json({ ok: true, ...status });
   } catch (err) {
     res.status(400).json({ ok: false, error: err.message || 'Не удалось установить SSH-ключ' });
@@ -177,7 +184,8 @@ app.post('/api/setup-ssh-key', async (req, res) => {
 });
 
 // --- Server telemetry (CPU, RAM, Disk, GPU) ---
-app.get('/api/telemetry', async (_req, res) => {
+app.get('/api/telemetry', async (req, res) => {
+  const sessionId = getSessionId(req);
   try {
     const script = [
       'echo "HOSTNAME=$(hostname)"',
@@ -196,7 +204,7 @@ app.get('/api/telemetry', async (_req, res) => {
       'if [ -r /sys/class/drm/card0/device/mem_info_vram_used ]; then echo "GPU_AMD_VRAM=$(cat /sys/class/drm/card0/device/mem_info_vram_used 2>/dev/null) $(cat /sys/class/drm/card0/device/mem_info_vram_total 2>/dev/null)"; fi',
     ].join('; ');
 
-    const { stdout } = await ssh.exec(script);
+    const { stdout } = await ssh.exec(script, 15000, sessionId);
     const data = {};
     for (const line of stdout.split('\n')) {
       const idx = line.indexOf('=');
@@ -235,7 +243,7 @@ app.get('/api/telemetry', async (_req, res) => {
     res.json({
       ok: true,
       telemetry: {
-        hostname: data.HOSTNAME || ssh.config.host,
+        hostname: data.HOSTNAME || ssh.getSession(sessionId).config.host,
         os: data.OS || 'Linux',
         kernel: data.KERNEL || '',
         uptime: (data.UPTIME || '').replace(/^up\s+/i, ''),
@@ -275,7 +283,8 @@ function parseJsonLines(text) {
     .filter(Boolean);
 }
 
-app.get('/api/docker', async (_req, res) => {
+app.get('/api/docker', async (req, res) => {
+  const sessionId = getSessionId(req);
   try {
     const cmd = [
       'docker ps -a --no-trunc --format "{{json .}}" 2>&1',
@@ -285,7 +294,7 @@ app.get('/api/docker', async (_req, res) => {
       'docker images --format "{{json .}}" 2>/dev/null || true',
     ].join('; ');
 
-    const { stdout } = await ssh.exec(cmd, 20000);
+    const { stdout } = await ssh.exec(cmd, 20000, sessionId);
     const [psPart, rest = ''] = stdout.split('===STATS===');
     const [statsPart, imagesPart = ''] = rest.split('===IMAGES===');
 
@@ -359,7 +368,7 @@ app.post('/api/docker/:id/:action', async (req, res) => {
       return res.status(400).json({ ok: false, error: 'Недопустимое действие' });
     }
     const cmd = action === 'rm' ? `docker rm -f ${id}` : `docker ${action} ${id}`;
-    const result = await ssh.exec(cmd, 30000);
+    const result = await ssh.exec(cmd, 30000, getSessionId(req));
     if (result.code !== 0) {
       return res.status(400).json({ ok: false, error: result.stderr || result.stdout || 'Docker error' });
     }
@@ -373,7 +382,7 @@ app.get('/api/docker/:id/logs', async (req, res) => {
   try {
     const id = req.params.id.replace(/[^a-zA-Z0-9_.-]/g, '');
     const tail = Math.min(1000, Math.max(20, Number(req.query.tail) || 200));
-    const result = await ssh.exec(`docker logs --tail ${tail} --timestamps ${id} 2>&1`, 15000);
+    const result = await ssh.exec(`docker logs --tail ${tail} --timestamps ${id} 2>&1`, 15000, getSessionId(req));
     res.json({ ok: true, logs: result.stdout });
   } catch (err) {
     handleApiError(res, err);
@@ -392,7 +401,7 @@ app.post('/api/docker/compose/:action', async (req, res) => {
     if (action === 'down') subCmd = 'docker compose down';
     else if (action === 'restart') subCmd = 'docker compose restart';
     else if (action === 'pull') subCmd = 'docker compose pull && docker compose up -d';
-    const result = await ssh.exec(`cd '${safeDir}' && ${subCmd} 2>&1`, 120000);
+    const result = await ssh.exec(`cd '${safeDir}' && ${subCmd} 2>&1`, 120000, getSessionId(req));
     if (result.code !== 0) {
       return res.status(400).json({ ok: false, error: result.stdout || result.stderr || `Compose ${project} error` });
     }
@@ -402,18 +411,18 @@ app.post('/api/docker/compose/:action', async (req, res) => {
   }
 });
 
-app.get('/api/docker/df', async (_req, res) => {
+app.get('/api/docker/df', async (req, res) => {
   try {
-    const { stdout } = await ssh.exec('docker system df --format "{{json .}}" 2>/dev/null || true', 15000);
+    const { stdout } = await ssh.exec('docker system df --format "{{json .}}" 2>/dev/null || true', 15000, getSessionId(req));
     res.json({ ok: true, items: parseJsonLines(stdout) });
   } catch (err) {
     handleApiError(res, err);
   }
 });
 
-app.post('/api/docker/prune', async (_req, res) => {
+app.post('/api/docker/prune', async (req, res) => {
   try {
-    const result = await ssh.exec('docker system prune -f 2>&1', 60000);
+    const result = await ssh.exec('docker system prune -f 2>&1', 60000, getSessionId(req));
     res.json({ ok: true, output: result.stdout });
   } catch (err) {
     handleApiError(res, err);
@@ -565,7 +574,7 @@ function parseDockerPublishedSites(containers, hostIp) {
   return sites;
 }
 
-async function detectPortProtocols(ports) {
+async function detectPortProtocols(ports, sessionId = 'default') {
   const cleanPorts = [...new Set(ports.map(Number).filter((p) => p > 0 && p < 65536))].slice(0, 30);
   if (cleanPorts.length === 0) return {};
 
@@ -578,7 +587,7 @@ async function detectPortProtocols(ports) {
     )
     .join(' ') + ' wait';
 
-  const { stdout } = await ssh.exec(cmd, 10000);
+  const { stdout } = await ssh.exec(cmd, 10000, sessionId);
   const map = {};
   for (const line of stdout.split('\n')) {
     const m = line.trim().match(/^(\d+)=(https?):(\d+)$/);
@@ -589,9 +598,10 @@ async function detectPortProtocols(ports) {
   return map;
 }
 
-app.get('/api/sites', async (_req, res) => {
+app.get('/api/sites', async (req, res) => {
+  const sessionId = getSessionId(req);
   try {
-    const hostIp = ssh.config.host;
+    const hostIp = ssh.getSession(sessionId).config.host;
     const probeCmd = [
       'echo "===NGINX==="',
       'cat /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf 2>/dev/null || true',
@@ -603,7 +613,7 @@ app.get('/api/sites', async (_req, res) => {
       'ss -tlnp 2>/dev/null || netstat -tlnp 2>/dev/null || true',
     ].join('; ');
 
-    const { stdout } = await ssh.exec(probeCmd, 15000);
+    const { stdout } = await ssh.exec(probeCmd, 15000, sessionId);
     const [, afterNginx = ''] = stdout.split('===NGINX===');
     const [nginxRaw, afterCaddy = ''] = afterNginx.split('===CADDY===');
     const [caddyRaw, afterDocker = ''] = afterCaddy.split('===DOCKER===');
@@ -670,7 +680,7 @@ app.get('/api/sites', async (_req, res) => {
     }
 
     // Live-detect HTTP vs HTTPS for each port on the server
-    const protoMap = await detectPortProtocols(allSites.map((s) => s.port));
+    const protoMap = await detectPortProtocols(allSites.map((s) => s.port), sessionId);
     for (const s of allSites) {
       const probed = protoMap[s.port];
       if (probed && probed.code > 0) {
@@ -690,7 +700,7 @@ app.get('/api/sites', async (_req, res) => {
 app.post('/api/sites/check', async (req, res) => {
   try {
     const ports = Array.isArray(req.body?.ports) ? req.body.ports : [];
-    const protoMap = await detectPortProtocols(ports);
+    const protoMap = await detectPortProtocols(ports, getSessionId(req));
     const results = {};
     for (const [p, info] of Object.entries(protoMap)) {
       results[p] = info.code;
@@ -878,11 +888,12 @@ app.post('/api/settings', (req, res) => {
 
 // --- SFTP File Manager ---
 app.get('/api/sftp/list', async (req, res) => {
+  const sessionId = getSessionId(req);
   try {
-    const sftp = await ssh.getSftp();
+    const sftp = await ssh.getSftp(sessionId);
     let targetPath = String(req.query.path || '').trim();
     if (!targetPath) {
-      const homeRes = await ssh.exec('echo "$HOME"');
+      const homeRes = await ssh.exec('echo "$HOME"', 15000, sessionId);
       targetPath = homeRes.stdout.trim() || '/';
     }
     sftp.readdir(targetPath, (err, list) => {
@@ -911,7 +922,7 @@ app.get('/api/sftp/read', async (req, res) => {
   try {
     const filePath = String(req.query.path || '');
     if (!filePath) return res.status(400).json({ ok: false, error: 'Не указан путь' });
-    const sftp = await ssh.getSftp();
+    const sftp = await ssh.getSftp(getSessionId(req));
     sftp.stat(filePath, (statErr, stats) => {
       if (statErr) {
         try { sftp.end(); } catch (_) {}
@@ -936,7 +947,7 @@ app.post('/api/sftp/write', async (req, res) => {
   try {
     const { path: filePath, content } = req.body || {};
     if (!filePath) return res.status(400).json({ ok: false, error: 'Не указан путь' });
-    const sftp = await ssh.getSftp();
+    const sftp = await ssh.getSftp(getSessionId(req));
     sftp.writeFile(filePath, String(content ?? ''), 'utf8', (err) => {
       try { sftp.end(); } catch (_) {}
       if (err) return res.status(400).json({ ok: false, error: err.message });
@@ -951,7 +962,7 @@ app.get('/api/sftp/download', async (req, res) => {
   try {
     const filePath = String(req.query.path || '');
     if (!filePath) return res.status(400).send('Path required');
-    const sftp = await ssh.getSftp();
+    const sftp = await ssh.getSftp(getSessionId(req));
     const filename = path.posix.basename(filePath);
     res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(filename)}"`);
     const stream = sftp.createReadStream(filePath);
@@ -972,7 +983,7 @@ app.post('/api/sftp/mkdir', async (req, res) => {
   try {
     const { path: dirPath } = req.body || {};
     if (!dirPath) return res.status(400).json({ ok: false, error: 'Не указан путь' });
-    const sftp = await ssh.getSftp();
+    const sftp = await ssh.getSftp(getSessionId(req));
     sftp.mkdir(dirPath, (err) => {
       try { sftp.end(); } catch (_) {}
       if (err) return res.status(400).json({ ok: false, error: err.message });
@@ -987,7 +998,7 @@ app.post('/api/sftp/delete', async (req, res) => {
   try {
     const { path: targetPath, type } = req.body || {};
     if (!targetPath) return res.status(400).json({ ok: false, error: 'Не указан путь' });
-    const sftp = await ssh.getSftp();
+    const sftp = await ssh.getSftp(getSessionId(req));
     const fn = type === 'dir' ? 'rmdir' : 'unlink';
     sftp[fn](targetPath, (err) => {
       try { sftp.end(); } catch (_) {}
@@ -1000,10 +1011,10 @@ app.post('/api/sftp/delete', async (req, res) => {
 });
 
 // --- Systemd Services ---
-app.get('/api/services', async (_req, res) => {
+app.get('/api/services', async (req, res) => {
   try {
     const cmd = 'systemctl list-units --type=service --all --no-pager --no-legend --plain 2>/dev/null | head -n 200';
-    const { stdout } = await ssh.exec(cmd, 15000);
+    const { stdout } = await ssh.exec(cmd, 15000, getSessionId(req));
     const services = [];
     for (const line of stdout.split('\n')) {
       const trimmed = line.trim();
@@ -1029,7 +1040,7 @@ app.post('/api/services/:name/:action', async (req, res) => {
     const action = req.params.action;
     const allowed = new Set(['start', 'stop', 'restart']);
     if (!allowed.has(action)) return res.status(400).json({ ok: false, error: 'Недопустимое действие' });
-    const result = await ssh.exec(`sudo -n systemctl ${action} ${name}.service 2>&1 || systemctl ${action} ${name}.service 2>&1`, 20000);
+    const result = await ssh.exec(`sudo -n systemctl ${action} ${name}.service 2>&1 || systemctl ${action} ${name}.service 2>&1`, 20000, getSessionId(req));
     if (result.code !== 0) {
       return res.status(400).json({ ok: false, error: result.stdout || result.stderr || 'systemctl error (возможно нужен sudo без пароля)' });
     }
@@ -1048,13 +1059,15 @@ wssSsh.on('connection', (ws, req) => {
   const cols = Number(url.searchParams.get('cols')) || 100;
   const rows = Number(url.searchParams.get('rows')) || 30;
   const cmd = url.searchParams.get('cmd') || '';
-  ssh.openShell(ws, { cols, rows, initialCommand: cmd });
+  const sessionId = url.searchParams.get('sessionId') || 'default';
+  ssh.openShell(ws, { sessionId, cols, rows, initialCommand: cmd });
 });
 
 wssLogs.on('connection', (ws, req) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   const id = url.searchParams.get('id') || '';
-  ssh.streamLogs(ws, id);
+  const sessionId = url.searchParams.get('sessionId') || 'default';
+  ssh.streamLogs(ws, id, sessionId);
 });
 
 server.on('upgrade', (req, socket, head) => {

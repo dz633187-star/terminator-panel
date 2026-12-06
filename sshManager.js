@@ -4,8 +4,9 @@ const path = require('path');
 const { execFile } = require('child_process');
 const { Client } = require('ssh2');
 
-class SSHManager {
-  constructor() {
+class SSHSession {
+  constructor(id) {
+    this.id = id;
     this.client = null;
     this.connected = false;
     this.connecting = false;
@@ -15,7 +16,20 @@ class SSHManager {
       port: Number(process.env.SSH_PORT || 22),
       username: process.env.SSH_USER || '',
     };
-    this.authOpts = {};
+  }
+}
+
+class SSHManager {
+  constructor() {
+    this.sessions = new Map();
+  }
+
+  getSession(sessionId = 'default') {
+    const id = String(sessionId || 'default');
+    if (!this.sessions.has(id)) {
+      this.sessions.set(id, new SSHSession(id));
+    }
+    return this.sessions.get(id);
   }
 
   getAvailableKeys() {
@@ -31,43 +45,47 @@ class SSHManager {
     return found;
   }
 
-  getStatus() {
+  getStatus(sessionId = 'default') {
+    const s = this.getSession(sessionId);
     return {
-      connected: this.connected,
-      connecting: this.connecting,
-      host: this.config.host,
-      port: this.config.port,
-      username: this.config.username,
+      sessionId: s.id,
+      connected: s.connected,
+      connecting: s.connecting,
+      host: s.config.host,
+      port: s.config.port,
+      username: s.config.username,
       availableKeys: this.getAvailableKeys().map((p) => path.basename(p)),
-      lastError: this.lastError,
+      lastError: s.lastError,
     };
   }
 
-  disconnect() {
-    if (this.client) {
+  disconnect(sessionId = 'default') {
+    const s = this.getSession(sessionId);
+    if (s.client) {
       try {
-        this.client.end();
+        s.client.end();
       } catch (_) {}
-      this.client = null;
+      s.client = null;
     }
-    this.connected = false;
-    this.connecting = false;
+    s.connected = false;
+    s.connecting = false;
   }
 
-  connect({ host, port, username, password, passphrase, useKey = true } = {}) {
-    this.disconnect();
+  connect({ sessionId = 'default', host, port, username, password, passphrase, useKey = true } = {}) {
+    const s = this.getSession(sessionId);
+    this.disconnect(sessionId);
 
-    if (host) this.config.host = host.trim();
-    if (port) this.config.port = Number(port) || 22;
-    if (username) this.config.username = username.trim();
+    if (host) s.config.host = host.trim();
+    if (port) s.config.port = Number(port) || 22;
+    if (username) s.config.username = username.trim();
 
-    this.connecting = true;
-    this.lastError = null;
+    s.connecting = true;
+    s.lastError = null;
 
     const connectConfig = {
-      host: this.config.host,
-      port: this.config.port,
-      username: this.config.username,
+      host: s.config.host,
+      port: s.config.port,
+      username: s.config.username,
       readyTimeout: 8000,
       keepaliveInterval: 15000,
       keepaliveCountMax: 3,
@@ -93,32 +111,30 @@ class SSHManager {
       }
     }
 
-    this.authOpts = connectConfig;
-
     return new Promise((resolve, reject) => {
       const conn = new Client();
 
       conn.on('ready', () => {
-        this.client = conn;
-        this.connected = true;
-        this.connecting = false;
-        this.lastError = null;
-        resolve(this.getStatus());
+        s.client = conn;
+        s.connected = true;
+        s.connecting = false;
+        s.lastError = null;
+        resolve(this.getStatus(sessionId));
       });
 
       conn.on('error', (err) => {
-        this.connected = false;
-        this.connecting = false;
-        this.lastError = err.message || 'SSH connection error';
-        if (this.client === conn) this.client = null;
+        s.connected = false;
+        s.connecting = false;
+        s.lastError = err.message || 'SSH connection error';
+        if (s.client === conn) s.client = null;
         reject(err);
       });
 
       conn.on('close', () => {
-        if (this.client === conn) {
-          this.connected = false;
-          this.connecting = false;
-          this.client = null;
+        if (s.client === conn) {
+          s.connected = false;
+          s.connecting = false;
+          s.client = null;
         }
       });
 
@@ -129,8 +145,8 @@ class SSHManager {
       try {
         conn.connect(connectConfig);
       } catch (err) {
-        this.connecting = false;
-        this.lastError = err.message;
+        s.connecting = false;
+        s.lastError = err.message;
         reject(err);
       }
     });
@@ -153,11 +169,12 @@ class SSHManager {
     });
   }
 
-  async installPublicKey({ host, port, username, password }) {
+  async installPublicKey({ sessionId = 'default', host, port, username, password }) {
+    const s = this.getSession(sessionId);
     const { pubKey } = await this.ensureLocalKeyPair();
-    if (!this.connected) {
+    if (!s.connected) {
       if (!password) throw new Error('Для установки ключа введите пароль SSH');
-      await this.connect({ host, port, username, password, useKey: false });
+      await this.connect({ sessionId, host, port, username, password, useKey: false });
     }
     const safePub = pubKey.replace(/'/g, "'\\''");
     const cmd = [
@@ -167,16 +184,17 @@ class SSHManager {
       'chmod 600 ~/.ssh/authorized_keys',
       `grep -qxF '${safePub}' ~/.ssh/authorized_keys || echo '${safePub}' >> ~/.ssh/authorized_keys`,
     ].join(' && ');
-    const res = await this.exec(cmd, 10000);
+    const res = await this.exec(cmd, 10000, sessionId);
     if (res.code !== 0) {
       throw new Error(res.stderr || 'Не удалось записать ключ в authorized_keys');
     }
-    return this.getStatus();
+    return this.getStatus(sessionId);
   }
 
-  exec(command, timeoutMs = 15000) {
+  exec(command, timeoutMs = 15000, sessionId = 'default') {
+    const s = this.getSession(sessionId);
     return new Promise((resolve, reject) => {
-      if (!this.client || !this.connected) {
+      if (!s.client || !s.connected) {
         return reject(new Error('NOT_CONNECTED'));
       }
 
@@ -191,7 +209,7 @@ class SSHManager {
         }
       }, timeoutMs);
 
-      this.client.exec(command, (err, stream) => {
+      s.client.exec(command, (err, stream) => {
         if (err) {
           clearTimeout(timer);
           if (!settled) {
@@ -220,20 +238,22 @@ class SSHManager {
     });
   }
 
-  getSftp() {
+  getSftp(sessionId = 'default') {
+    const s = this.getSession(sessionId);
     return new Promise((resolve, reject) => {
-      if (!this.client || !this.connected) {
+      if (!s.client || !s.connected) {
         return reject(new Error('NOT_CONNECTED'));
       }
-      this.client.sftp((err, sftp) => {
+      s.client.sftp((err, sftp) => {
         if (err) return reject(err);
         resolve(sftp);
       });
     });
   }
 
-  streamLogs(ws, containerId) {
-    if (!this.client || !this.connected) {
+  streamLogs(ws, containerId, sessionId = 'default') {
+    const s = this.getSession(sessionId);
+    if (!s.client || !s.connected) {
       ws.send(JSON.stringify({ type: 'error', message: 'Нет активного SSH подключения' }));
       ws.close();
       return;
@@ -244,7 +264,7 @@ class SSHManager {
       ws.close();
       return;
     }
-    this.client.exec(`docker logs -f --tail 120 --timestamps ${safeId} 2>&1`, (err, stream) => {
+    s.client.exec(`docker logs -f --tail 120 --timestamps ${safeId} 2>&1`, (err, stream) => {
       if (err) {
         ws.send(JSON.stringify({ type: 'error', message: err.message }));
         ws.close();
@@ -274,14 +294,15 @@ class SSHManager {
     });
   }
 
-  openShell(ws, { cols = 100, rows = 30, initialCommand = '' } = {}) {
-    if (!this.client || !this.connected) {
+  openShell(ws, { sessionId = 'default', cols = 100, rows = 30, initialCommand = '' } = {}) {
+    const s = this.getSession(sessionId);
+    if (!s.client || !s.connected) {
       ws.send(JSON.stringify({ type: 'error', message: 'Нет активного SSH подключения' }));
       ws.close();
       return;
     }
 
-    this.client.shell({ term: 'xterm-256color', cols, rows }, (err, stream) => {
+    s.client.shell({ term: 'xterm-256color', cols, rows }, (err, stream) => {
       if (err) {
         ws.send(JSON.stringify({ type: 'error', message: err.message }));
         ws.close();
