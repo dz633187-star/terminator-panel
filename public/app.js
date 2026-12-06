@@ -6,6 +6,9 @@ const state = {
   username: '',
   servers: [],
   activeServerId: null,
+  deviceTabs: [],
+  activeDeviceTabId: null,
+  deviceTabCounter: 0,
   availableKeys: [],
   telemetry: null,
   livePolling: true,
@@ -187,7 +190,6 @@ async function saveAppSettings() {
 
 function renderSavedServers() {
   const modalSel = $('#savedServersSelect');
-  const quickSel = $('#quickServerSelect');
 
   const modalOpts = ['<option value="">+ Новый сервер</option>'];
   for (const s of state.servers) {
@@ -198,17 +200,118 @@ function renderSavedServers() {
     modalSel.value = state.activeServerId;
   }
   $('#btnDeleteSavedServer').disabled = !modalSel.value;
+  renderDeviceTabs();
+}
 
-  if (state.servers.length > 0) {
-    quickSel.innerHTML = state.servers
-      .map((s) => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)}</option>`)
-      .join('');
-    if (state.activeServerId && state.servers.some((s) => s.id === state.activeServerId)) {
-      quickSel.value = state.activeServerId;
+function renderDeviceTabs() {
+  const list = $('#deviceTabsList');
+  if (!list) return;
+  if (state.deviceTabs.length === 0) {
+    list.innerHTML = '';
+    return;
+  }
+  list.innerHTML = state.deviceTabs
+    .map((t) => {
+      const isActive = t.id === state.activeDeviceTabId;
+      const isConn = isActive && state.connected;
+      return `
+      <div class="device-tab ${isActive ? 'active' : ''}" data-dtab="${escapeHtml(t.id)}" title="${escapeHtml(t.host ? `${t.username}@${t.host}:${t.port}` : 'Новая вкладка')}">
+        <span class="device-tab-dot ${isConn ? 'ok' : ''}"></span>
+        <span class="device-tab-title">${escapeHtml(t.title)}</span>
+        ${state.deviceTabs.length > 1 ? `<span class="device-tab-close" data-dclose="${escapeHtml(t.id)}">✕</span>` : ''}
+      </div>`;
+    })
+    .join('');
+}
+
+function syncActiveDeviceTab(srv) {
+  let tab = state.deviceTabs.find((t) => t.id === state.activeDeviceTabId);
+  if (!tab) {
+    tab = { id: `dev-${++state.deviceTabCounter}`, serverId: null, title: 'Новая вкладка', host: '', port: 22, username: '', password: '' };
+    state.deviceTabs.push(tab);
+    state.activeDeviceTabId = tab.id;
+  }
+  if (srv) {
+    tab.serverId = srv.id || tab.serverId;
+    tab.host = srv.host || '';
+    tab.port = srv.port || 22;
+    tab.username = srv.username || '';
+    tab.password = srv.password !== undefined ? srv.password : tab.password;
+    tab.title = srv.name || (tab.host ? `${tab.username}@${tab.host}` : 'Новая вкладка');
+  }
+  renderDeviceTabs();
+}
+
+async function switchDeviceTab(tabId) {
+  if (tabId === state.activeDeviceTabId) return;
+  const tab = state.deviceTabs.find((t) => t.id === tabId);
+  if (!tab) return;
+
+  state.activeDeviceTabId = tab.id;
+  state.activeServerId = tab.serverId || null;
+  state.host = tab.host || '';
+  state.port = tab.port || 22;
+  state.username = tab.username || '';
+
+  // Reset current telemetry/lists for the newly focused device tab
+  state.telemetry = null;
+  state.sites = [];
+  state.containers = [];
+  state.images = [];
+  state.services = [];
+  state.history = { cpu: [], ram: [], gpu: [], net: [] };
+  state.lastNet = null;
+  stopLivePolling();
+
+  fillServerForm(tab.host ? tab : null);
+  renderSavedServers();
+  updateConnectionUI();
+  renderAll();
+
+  if (tab.host && tab.username) {
+    toast(`Переключение на ${tab.title}...`);
+    try {
+      const res = await api('/api/connect', {
+        method: 'POST',
+        body: JSON.stringify({
+          host: tab.host,
+          port: tab.port,
+          username: tab.username,
+          password: tab.password || '',
+          useKey: true,
+        }),
+      });
+      state.connected = res.connected;
+      state.demoMode = false;
+      updateConnectionUI();
+      renderDeviceTabs();
+      startLivePolling();
+      await refreshAll();
+      toast(`Подключено к ${tab.username}@${tab.host}`);
+    } catch (err) {
+      state.connected = false;
+      updateConnectionUI();
+      renderDeviceTabs();
+      toast(`Не удалось подключиться: ${err.message}`, 'err');
     }
-    quickSel.classList.remove('hidden');
   } else {
-    quickSel.classList.add('hidden');
+    state.connected = false;
+    updateConnectionUI();
+    renderDeviceTabs();
+  }
+}
+
+function closeDeviceTab(tabId) {
+  if (state.deviceTabs.length <= 1) return;
+  const idx = state.deviceTabs.findIndex((t) => t.id === tabId);
+  if (idx === -1) return;
+  state.deviceTabs.splice(idx, 1);
+  if (state.activeDeviceTabId === tabId) {
+    const nextTab = state.deviceTabs[Math.max(0, idx - 1)];
+    state.activeDeviceTabId = null;
+    switchDeviceTab(nextTab.id);
+  } else {
+    renderDeviceTabs();
   }
 }
 
@@ -233,6 +336,26 @@ async function loadSavedServers() {
     const res = await api('/api/servers');
     state.servers = res.items || [];
     state.activeServerId = res.activeId || state.servers[0]?.id || null;
+    if (state.deviceTabs.length === 0) {
+      if (state.servers.length > 0) {
+        state.deviceTabs = state.servers.map((s) => ({
+          id: `dev-${++state.deviceTabCounter}`,
+          serverId: s.id,
+          title: s.name || `${s.username}@${s.host}`,
+          host: s.host,
+          port: s.port,
+          username: s.username,
+          password: s.password || '',
+        }));
+        const activeTab = state.deviceTabs.find((t) => t.serverId === state.activeServerId) || state.deviceTabs[0];
+        state.activeDeviceTabId = activeTab.id;
+      } else {
+        state.deviceTabs = [
+          { id: `dev-${++state.deviceTabCounter}`, serverId: null, title: 'Новая вкладка', host: '', port: 22, username: '', password: '' },
+        ];
+        state.activeDeviceTabId = state.deviceTabs[0].id;
+      }
+    }
     renderSavedServers();
     const active = state.servers.find((s) => s.id === state.activeServerId);
     if (active) {
@@ -1056,8 +1179,16 @@ $('#connectForm').addEventListener('submit', async (e) => {
     state.host = res.host;
     state.port = res.port;
     state.username = res.username;
+    syncActiveDeviceTab({
+      name: $('#inpServerName').value.trim() || `${res.username}@${res.host}`,
+      host: res.host,
+      port: res.port,
+      username: res.username,
+      password: $('#inpPass').value,
+    });
     $('#connectModal').classList.add('hidden');
     updateConnectionUI();
+    renderDeviceTabs();
     toast(`Подключено к ${state.username}@${state.host}`);
     startLivePolling();
     await refreshAll();
@@ -1542,6 +1673,7 @@ $('#btnSaveServer').addEventListener('click', async () => {
     state.host = host;
     state.port = port;
     state.username = username;
+    syncActiveDeviceTab(res.item);
     renderSavedServers();
     updateConnectionUI();
     toast(`Сервер сохранён: ${res.item.name}`);
@@ -1567,37 +1699,30 @@ $('#btnDeleteSavedServer').addEventListener('click', async () => {
   }
 });
 
-$('#quickServerSelect').addEventListener('change', async (e) => {
-  const srv = state.servers.find((s) => s.id === e.target.value);
-  if (!srv) return;
-  state.activeServerId = srv.id;
-  state.host = srv.host;
-  state.port = srv.port;
-  state.username = srv.username;
-  fillServerForm(srv);
-  renderSavedServers();
-  updateConnectionUI();
-  toast(`Переключение на ${srv.name}...`);
-  try {
-    const res = await api('/api/connect', {
-      method: 'POST',
-      body: JSON.stringify({
-        host: srv.host,
-        port: srv.port,
-        username: srv.username,
-        password: srv.password || '',
-        useKey: true,
-      }),
-    });
-    state.connected = res.connected;
-    state.demoMode = false;
-    updateConnectionUI();
-    startLivePolling();
-    await refreshAll();
-    toast(`Подключено к ${srv.username}@${srv.host}`);
-  } catch (err) {
-    toast(`Не удалось подключиться: ${err.message}`, 'err');
+$('#deviceTabsList').addEventListener('click', (e) => {
+  const closeId = e.target.dataset.dclose;
+  if (closeId) {
+    e.stopPropagation();
+    return closeDeviceTab(closeId);
   }
+  const tabEl = e.target.closest('.device-tab');
+  if (tabEl) switchDeviceTab(tabEl.dataset.dtab);
+});
+
+$('#btnAddDeviceTab').addEventListener('click', () => {
+  const newTab = {
+    id: `dev-${++state.deviceTabCounter}`,
+    serverId: null,
+    title: 'Новая вкладка',
+    host: '',
+    port: 22,
+    username: '',
+    password: '',
+  };
+  state.deviceTabs.push(newTab);
+  switchDeviceTab(newTab.id);
+  $('#connectError').classList.add('hidden');
+  $('#connectModal').classList.remove('hidden');
 });
 
 $('#btnExportServers').addEventListener('click', () => {

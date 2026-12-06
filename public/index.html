@@ -13,6 +13,12 @@
 </head>
 <body>
   <div class="app-shell">
+    <!-- Browser-style Device Tab Bar -->
+    <div class="device-tabs-bar" id="deviceTabsBar">
+      <div class="device-tabs-list" id="deviceTabsList"></div>
+      <button class="device-tab-add" id="btnAddDeviceTab" title="Открыть вкладку для нового устройства">+</button>
+    </div>
+
     <!-- Top Instrument Bar -->
     <header class="topbar">
       <div class="topbar-left">
@@ -20,7 +26,6 @@
           <span class="led" id="connLed"></span>
           <span class="mono server-target" id="serverTargetLabel">Сервер не выбран</span>
         </div>
-        <select class="input mono hidden" id="quickServerSelect" title="Быстрое переключение между сохранёнными серверами" style="padding:4px 8px;font-size:12px;max-width:210px"></select>
         <span class="conn-state" id="connStateText">Не подключено</span>
       </div>
 
