@@ -202,6 +202,8 @@ app.get('/api/telemetry', async (req, res) => {
       'if command -v nvidia-smi >/dev/null 2>&1; then echo "GPU_NVIDIA=$(nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits 2>/dev/null | head -n1)"; fi',
       'if [ -r /sys/class/drm/card0/device/gpu_busy_percent ]; then echo "GPU_AMD_UTIL=$(cat /sys/class/drm/card0/device/gpu_busy_percent 2>/dev/null)"; fi',
       'if [ -r /sys/class/drm/card0/device/mem_info_vram_used ]; then echo "GPU_AMD_VRAM=$(cat /sys/class/drm/card0/device/mem_info_vram_used 2>/dev/null) $(cat /sys/class/drm/card0/device/mem_info_vram_total 2>/dev/null)"; fi',
+      'echo "GPU_AMD_TEMP=$(cat /sys/class/drm/card0/device/hwmon/hwmon*/temp1_input 2>/dev/null | head -n1)"',
+      'echo "CPU_TEMP=$(for h in /sys/class/hwmon/hwmon*; do n=$(cat "$h/name" 2>/dev/null); case "$n" in coretemp|k10temp|zenpower|cpu_thermal|acpitz) cat "$h"/temp1_input 2>/dev/null; break;; esac; done; cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null | head -n1)"',
     ].join('; ');
 
     const { stdout } = await ssh.exec(script, 15000, sessionId);
@@ -230,15 +232,19 @@ app.get('/api/telemetry', async (req, res) => {
       };
     } else if (data.GPU_AMD_UTIL !== undefined) {
       const [vUsed, vTotal] = (data.GPU_AMD_VRAM || '0 0').split(/\s+/).map(Number);
+      const rawGpuT = Number(data.GPU_AMD_TEMP);
       gpu = {
         available: true,
         name: 'AMD GPU',
         utilPercent: Math.max(0, Math.min(100, Math.round(Number(data.GPU_AMD_UTIL) || 0))),
         memUsedMb: Math.round((vUsed || 0) / (1024 * 1024)),
         memTotalMb: Math.round((vTotal || 0) / (1024 * 1024)),
-        tempC: null,
+        tempC: rawGpuT > 0 ? Math.round(rawGpuT > 1000 ? rawGpuT / 1000 : rawGpuT) : null,
       };
     }
+
+    const rawCpuT = Number((data.CPU_TEMP || '').trim().split(/\s+/)[0]);
+    const cpuTempC = rawCpuT > 0 ? Math.round(rawCpuT > 1000 ? rawCpuT / 1000 : rawCpuT) : null;
 
     res.json({
       ok: true,
@@ -250,6 +256,7 @@ app.get('/api/telemetry', async (req, res) => {
         load: data.LOAD || '0.00 0.00 0.00',
         cores: Number(data.CORES) || 1,
         cpuPercent: Math.max(0, Math.min(100, Math.round(Number(data.CPU) || 0))),
+        cpuTempC,
         memUsedMb: memUsed || 0,
         memTotalMb: memTotal || 0,
         diskUsedGb: Number(diskUsed) || 0,

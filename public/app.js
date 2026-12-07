@@ -609,10 +609,14 @@ function drawSparkline(svgId, values, maxVal = 100, color = '#f59e0b') {
   const max = Math.max(maxVal, ...values, 1);
   const pts = values.map((v, i) => {
     const x = (i / (values.length - 1)) * w;
-    const y = h - 2 - (Math.min(v, max) / max) * (h - 6);
+    const y = h - 3 - (Math.min(v, max) / max) * (h - 7);
     return `${x.toFixed(1)},${y.toFixed(1)}`;
   });
-  svg.innerHTML = `<polyline fill="none" stroke="${color}" stroke-width="1.8" points="${pts.join(' ')}" />`;
+  const areaPts = `0,${h} ${pts.join(' ')} ${w},${h}`;
+  svg.innerHTML =
+    `<line x1="0" y1="${h / 2}" x2="${w}" y2="${h / 2}" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3 3" />` +
+    `<polygon fill="${color}" fill-opacity="0.14" points="${areaPts}" />` +
+    `<polyline fill="none" stroke="${color}" stroke-width="1.6" points="${pts.join(' ')}" />`;
 }
 
 function formatRate(bytesPerSec) {
@@ -657,10 +661,13 @@ function renderTelemetry() {
   pushHistory('gpu', t.gpu?.available ? t.gpu.utilPercent : 0);
   pushHistory('net', Math.round((rxRate + txRate) / 1024));
 
-  $('#topCpu').textContent = `${t.cpuPercent}%`;
+  const cpuTempTxt = t.cpuTempC ? ` · ${t.cpuTempC}°C` : '';
+  const gpuTempTxt = t.gpu?.available && t.gpu.tempC !== null ? ` · ${t.gpu.tempC}°C` : '';
+
+  $('#topCpu').textContent = `${t.cpuPercent}%${cpuTempTxt}`;
   $('#topRam').textContent = `${(t.memUsedMb / 1024).toFixed(1)}/${(t.memTotalMb / 1024).toFixed(0)}G`;
   $('#topDisk').textContent = `${t.diskPercent}%`;
-  $('#topGpu').textContent = t.gpu?.available ? `${t.gpu.utilPercent}%` : '—';
+  $('#topGpu').textContent = t.gpu?.available ? `${t.gpu.utilPercent}%${gpuTempTxt}` : '—';
   $('#topNet').textContent = formatRate(rxRate + txRate);
   $('#topUptime').textContent = t.uptime || '—';
 
@@ -670,7 +677,7 @@ function renderTelemetry() {
 
   $('#ovCpuVal').textContent = `${t.cpuPercent}%`;
   $('#ovCpuBar').style.width = `${t.cpuPercent}%`;
-  $('#ovCpuSub').textContent = `${t.cores} ядер · load ${t.load}`;
+  $('#ovCpuSub').textContent = `${t.cores} ядер · load ${t.load}${cpuTempTxt}`;
   drawSparkline('#sparkCpu', state.history.cpu, 100, '#f59e0b');
 
   $('#ovRamVal').textContent = `${ramPct}%`;
