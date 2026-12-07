@@ -92,6 +92,19 @@ function toast(msg, type = 'ok') {
   setTimeout(() => el.remove(), 3400);
 }
 
+function markDisconnected(reason = '') {
+  const wasConnected = state.connected;
+  state.connected = false;
+  const tab = state.deviceTabs.find((t) => t.id === state.activeDeviceTabId);
+  if (tab) tab.connected = false;
+  stopLivePolling();
+  updateConnectionUI();
+  renderDeviceTabs();
+  if (wasConnected && reason) {
+    toast(reason, 'err');
+  }
+}
+
 async function api(url, opts = {}) {
   const headers = {
     'Content-Type': 'application/json',
@@ -104,7 +117,12 @@ async function api(url, opts = {}) {
   });
   const data = await res.json();
   if (!res.ok || data.ok === false) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    if (res.status === 401 || data.code === 'NOT_CONNECTED') {
+      markDisconnected('Соединение с сервером потеряно');
+    }
+    const err = new Error(data.error || `HTTP ${res.status}`);
+    err.code = data.code;
+    throw err;
   }
   return data;
 }
@@ -499,7 +517,13 @@ function startLivePolling() {
       const res = await api('/api/telemetry');
       state.telemetry = res.telemetry;
       renderTelemetry();
-    } catch (_) {
+    } catch (err) {
+      if (state.connected && err.code !== 'NOT_CONNECTED') {
+        try {
+          const st = await api('/api/status');
+          if (!st.connected) markDisconnected('Соединение с сервером разорвано');
+        } catch (_) {}
+      }
     } finally {
       state.telemetryBusy = false;
     }
@@ -1125,7 +1149,14 @@ function connectTerminalWs(tabObj, initialCmd = '') {
       const msg = JSON.parse(ev.data);
       if (msg.type === 'data') tabObj.term.write(msg.data);
       else if (msg.type === 'error') tabObj.term.writeln(`\r\n\x1b[31m${msg.message}\x1b[0m`);
-      else if (msg.type === 'exit') tabObj.term.writeln('\r\n\x1b[90m[Сессия завершена]\x1b[0m');
+      else if (msg.type === 'exit') {
+        tabObj.term.writeln('\r\n\x1b[90m[Сессия завершена]\x1b[0m');
+        if (state.connected && tabObj.deviceTabId === state.activeDeviceTabId) {
+          api('/api/status').then((st) => {
+            if (!st.connected) markDisconnected('SSH-соединение разорвано');
+          }).catch(() => {});
+        }
+      }
     } catch (_) {}
   };
 

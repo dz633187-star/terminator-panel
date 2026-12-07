@@ -87,8 +87,8 @@ class SSHManager {
       port: s.config.port,
       username: s.config.username,
       readyTimeout: 8000,
-      keepaliveInterval: 15000,
-      keepaliveCountMax: 3,
+      keepaliveInterval: 5000,
+      keepaliveCountMax: 2,
     };
 
     if (password) {
@@ -128,6 +128,14 @@ class SSHManager {
         s.lastError = err.message || 'SSH connection error';
         if (s.client === conn) s.client = null;
         reject(err);
+      });
+
+      conn.on('end', () => {
+        if (s.client === conn) {
+          s.connected = false;
+          s.connecting = false;
+          s.client = null;
+        }
       });
 
       conn.on('close', () => {
