@@ -12,10 +12,11 @@ const PASSWORDS_FILE = path.join(DATA_DIR, 'passwords.json');
 const SERVERS_FILE = path.join(DATA_DIR, 'servers.json');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 
-app.use(express.json());
+app.use(express.json({ limit: '5mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 app.use('/vendor/xterm', express.static(path.join(__dirname, 'node_modules', '@xterm', 'xterm')));
 app.use('/vendor/xterm-fit', express.static(path.join(__dirname, 'node_modules', '@xterm', 'addon-fit')));
+app.use('/vendor/xterm-webgl', express.static(path.join(__dirname, 'node_modules', '@xterm', 'addon-webgl')));
 
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -184,35 +185,91 @@ app.post('/api/setup-ssh-key', async (req, res) => {
 });
 
 // --- Server telemetry (CPU, RAM, Disk, GPU) ---
+function parseProcStatCpu(line) {
+  const nums = String(line || '')
+    .trim()
+    .split(/\s+/)
+    .slice(1)
+    .map(Number)
+    .filter((n) => Number.isFinite(n));
+  if (nums.length < 4) return null;
+  const total = nums.reduce((acc, n) => acc + n, 0);
+  const idle = nums[3] + (nums[4] || 0);
+  return { total, idle };
+}
+
 app.get('/api/telemetry', async (req, res) => {
   const sessionId = getSessionId(req);
   try {
-    const script = [
-      'echo "HOSTNAME=$(hostname)"',
-      'echo "OS=$(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -s)"',
-      'echo "KERNEL=$(uname -r)"',
+    const session = ssh.getSession(sessionId);
+    const needStatic = !session.staticInfo;
+    const needInitialCpuSample = !session.prevCpuStat;
+
+    const scriptParts = [];
+    if (needStatic) {
+      scriptParts.push(
+        'echo "HOSTNAME=$(hostname)"',
+        'echo "OS=$(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -s)"',
+        'echo "KERNEL=$(uname -r)"',
+        'echo "CORES=$(nproc 2>/dev/null || echo 1)"',
+        'echo "DOCKER_VER=$(docker --version 2>/dev/null || echo none)"'
+      );
+    }
+
+    scriptParts.push(
       'echo "UPTIME=$(uptime -p 2>/dev/null || uptime)"',
       'echo "LOAD=$(cat /proc/loadavg 2>/dev/null | awk \'{print $1" "$2" "$3}\')"',
-      'echo "CORES=$(nproc 2>/dev/null || echo 1)"',
-      'read -r _ u1 n1 s1 i1 w1 q1 sq1 _ < /proc/stat; sleep 0.25; read -r _ u2 n2 s2 i2 w2 q2 sq2 _ < /proc/stat; t1=$((u1+n1+s1+i1+w1+q1+sq1)); t2=$((u2+n2+s2+i2+w2+q2+sq2)); dt=$((t2-t1)); di=$((i2-i1)); echo "CPU=$(awk -v dt=$dt -v di=$di \'BEGIN{if(dt>0) printf "%.0f", (dt-di)*100/dt; else print 0}\')"',
+      'echo "CPU_STAT=$(head -n1 /proc/stat 2>/dev/null)"'
+    );
+    if (needInitialCpuSample) {
+      scriptParts.push('sleep 0.1; echo "CPU_STAT2=$(head -n1 /proc/stat 2>/dev/null)"');
+    }
+    scriptParts.push(
       'echo "MEM=$(free -m 2>/dev/null | awk \'/Mem:/ {print $3" "$2}\')"',
       'echo "DISK=$(df -BG / 2>/dev/null | awk \'NR==2 {gsub("G",""); print $3" "$2" "$5}\')"',
       'echo "NET=$(awk \'/:/ && $1 !~ /lo:/ {rx+=$2; tx+=$10} END {print rx" "tx}\' /proc/net/dev 2>/dev/null)"',
-      'echo "DOCKER_VER=$(docker --version 2>/dev/null || echo none)"',
       'if command -v nvidia-smi >/dev/null 2>&1; then echo "GPU_NVIDIA=$(nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits 2>/dev/null | head -n1)"; fi',
       'if [ -r /sys/class/drm/card0/device/gpu_busy_percent ]; then echo "GPU_AMD_UTIL=$(cat /sys/class/drm/card0/device/gpu_busy_percent 2>/dev/null)"; fi',
       'if [ -r /sys/class/drm/card0/device/mem_info_vram_used ]; then echo "GPU_AMD_VRAM=$(cat /sys/class/drm/card0/device/mem_info_vram_used 2>/dev/null) $(cat /sys/class/drm/card0/device/mem_info_vram_total 2>/dev/null)"; fi',
       'echo "GPU_AMD_TEMP=$(cat /sys/class/drm/card0/device/hwmon/hwmon*/temp1_input 2>/dev/null | head -n1)"',
-      'echo "CPU_TEMP=$(for h in /sys/class/hwmon/hwmon*; do n=$(cat "$h/name" 2>/dev/null); case "$n" in coretemp|k10temp|zenpower|cpu_thermal|acpitz) cat "$h"/temp1_input 2>/dev/null; break;; esac; done; cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null | head -n1)"',
-    ].join('; ');
+      'echo "CPU_TEMP=$(for h in /sys/class/hwmon/hwmon*; do n=$(cat "$h/name" 2>/dev/null); case "$n" in coretemp|k10temp|zenpower|cpu_thermal|acpitz) cat "$h"/temp1_input 2>/dev/null; break;; esac; done; cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null | head -n1)"'
+    );
 
-    const { stdout } = await ssh.exec(script, 15000, sessionId);
+    const { stdout } = await ssh.exec(scriptParts.join('; '), 15000, sessionId);
     const data = {};
     for (const line of stdout.split('\n')) {
       const idx = line.indexOf('=');
       if (idx > 0) {
         data[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
       }
+    }
+
+    if (needStatic) {
+      session.staticInfo = {
+        hostname: data.HOSTNAME || session.config.host,
+        os: data.OS || 'Linux',
+        kernel: data.KERNEL || '',
+        cores: Number(data.CORES) || 1,
+        dockerAvailable: Boolean(data.DOCKER_VER && data.DOCKER_VER !== 'none'),
+        dockerVersion: data.DOCKER_VER || '',
+      };
+    }
+
+    let cpuPercent = 0;
+    const stat1 = parseProcStatCpu(data.CPU_STAT);
+    const stat2 = parseProcStatCpu(data.CPU_STAT2);
+    if (stat1 && stat2) {
+      const dt = stat2.total - stat1.total;
+      const di = stat2.idle - stat1.idle;
+      cpuPercent = dt > 0 ? Math.round(((dt - di) * 100) / dt) : 0;
+      session.prevCpuStat = stat2;
+    } else if (stat1 && session.prevCpuStat) {
+      const dt = stat1.total - session.prevCpuStat.total;
+      const di = stat1.idle - session.prevCpuStat.idle;
+      cpuPercent = dt > 0 ? Math.round(((dt - di) * 100) / dt) : 0;
+      session.prevCpuStat = stat1;
+    } else if (stat1) {
+      session.prevCpuStat = stat1;
     }
 
     const [memUsed, memTotal] = (data.MEM || '0 0').split(/\s+/).map(Number);
@@ -245,17 +302,18 @@ app.get('/api/telemetry', async (req, res) => {
 
     const rawCpuT = Number((data.CPU_TEMP || '').trim().split(/\s+/)[0]);
     const cpuTempC = rawCpuT > 0 ? Math.round(rawCpuT > 1000 ? rawCpuT / 1000 : rawCpuT) : null;
+    const staticInfo = session.staticInfo || {};
 
     res.json({
       ok: true,
       telemetry: {
-        hostname: data.HOSTNAME || ssh.getSession(sessionId).config.host,
-        os: data.OS || 'Linux',
-        kernel: data.KERNEL || '',
+        hostname: staticInfo.hostname || session.config.host,
+        os: staticInfo.os || 'Linux',
+        kernel: staticInfo.kernel || '',
         uptime: (data.UPTIME || '').replace(/^up\s+/i, ''),
         load: data.LOAD || '0.00 0.00 0.00',
-        cores: Number(data.CORES) || 1,
-        cpuPercent: Math.max(0, Math.min(100, Math.round(Number(data.CPU) || 0))),
+        cores: staticInfo.cores || 1,
+        cpuPercent: Math.max(0, Math.min(100, cpuPercent)),
         cpuTempC,
         memUsedMb: memUsed || 0,
         memTotalMb: memTotal || 0,
@@ -265,8 +323,8 @@ app.get('/api/telemetry', async (req, res) => {
         netRxBytes: netRx || 0,
         netTxBytes: netTx || 0,
         gpu,
-        dockerAvailable: data.DOCKER_VER && data.DOCKER_VER !== 'none',
-        dockerVersion: data.DOCKER_VER || '',
+        dockerAvailable: Boolean(staticInfo.dockerAvailable),
+        dockerVersion: staticInfo.dockerVersion || '',
       },
     });
   } catch (err) {
@@ -975,12 +1033,42 @@ async function callLlmCompletions({ baseUrl, apiKey, model, messages, useTools =
   return resp.json();
 }
 
+function extractThinkingAndReply(msg) {
+  const thinkingParts = [];
+  if (typeof msg?.reasoning_content === 'string' && msg.reasoning_content.trim()) {
+    thinkingParts.push(msg.reasoning_content.trim());
+  }
+  if (typeof msg?.reasoning === 'string' && msg.reasoning.trim()) {
+    thinkingParts.push(msg.reasoning.trim());
+  }
+
+  let cleanContent = typeof msg?.content === 'string' ? msg.content : '';
+  cleanContent = cleanContent
+    .replace(/<think>([\s\S]*?)<\/think>/gi, (_full, inner) => {
+      const trimmed = String(inner || '').trim();
+      if (trimmed) thinkingParts.push(trimmed);
+      return '';
+    })
+    .trim();
+
+  return {
+    thinking: thinkingParts.join('\n\n'),
+    cleanContent,
+  };
+}
+
 app.post('/api/ai/chat', async (req, res) => {
   const sessionId = getSessionId(req);
   const s = ssh.getSession(sessionId);
   if (!s.connected) {
     return res.status(401).json({ ok: false, code: 'NOT_CONNECTED', error: 'Сначала подключитесь по SSH к серверу' });
   }
+
+  const isStreaming = Boolean(req.body?.stream) || String(req.headers.accept || '').includes('application/x-ndjson');
+  const emit = (payload) => {
+    if (!isStreaming) return;
+    res.write(JSON.stringify({ ts: Date.now(), ...payload }) + '\n');
+  };
 
   try {
     const settings = readJson(SETTINGS_FILE, {});
@@ -991,6 +1079,13 @@ app.post('/api/ai/chat', async (req, res) => {
 
     const userMessages = Array.isArray(req.body?.messages) ? req.body.messages : [];
     const approvedCommand = req.body?.approvedCommand ? String(req.body.approvedCommand) : null;
+
+    if (isStreaming) {
+      res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders();
+    }
 
     const sysPrompt = {
       role: 'system',
@@ -1006,61 +1101,109 @@ app.post('/api/ai/chat', async (req, res) => {
     const executedSteps = [];
 
     if (approvedCommand) {
+      emit({ type: 'command_start', step: 0, command: approvedCommand, approved: true });
+      const t0 = Date.now();
       let execOut;
       try {
         execOut = await ssh.exec(approvedCommand, 60000, sessionId);
       } catch (err) {
         execOut = { code: 1, stdout: '', stderr: err.message };
       }
+      const durationMs = Date.now() - t0;
       const outText = `exitCode=${execOut.code}\nSTDOUT:\n${(execOut.stdout || '').slice(0, 4000)}\nSTDERR:\n${(execOut.stderr || '').slice(0, 2000)}`;
-      executedSteps.push({ command: approvedCommand, code: execOut.code, stdout: execOut.stdout, stderr: execOut.stderr });
+      executedSteps.push({ command: approvedCommand, code: execOut.code, stdout: execOut.stdout, stderr: execOut.stderr, durationMs });
+      emit({
+        type: 'command_done',
+        step: 0,
+        command: approvedCommand,
+        code: execOut.code,
+        stdout: execOut.stdout,
+        stderr: execOut.stderr,
+        durationMs,
+      });
       conversation.push({ role: 'user', content: `Результат выполнения команды \`${approvedCommand}\`:\n${outText}` });
     }
 
     for (let step = 0; step < 6; step++) {
+      emit({ type: 'step', step: step + 1, message: `Шаг ${step + 1}: запрос к модели (${model || 'auto'})...` });
       const completion = await callLlmCompletions({ baseUrl, apiKey, model, messages: conversation });
       const msg = completion.choices?.[0]?.message;
       if (!msg) throw new Error('Пустой ответ от LLM API');
 
+      const { thinking, cleanContent } = extractThinkingAndReply(msg);
+      if (thinking) {
+        emit({ type: 'thinking', step: step + 1, text: thinking });
+      }
+
       const toolCall = msg.tool_calls?.[0];
       let cmdToRun = null;
+      const textForRunMatch = cleanContent || (typeof msg.content === 'string' ? msg.content : '');
 
       if (toolCall && toolCall.function?.name === 'run_ssh_command') {
         try {
           const args = JSON.parse(toolCall.function.arguments || '{}');
           cmdToRun = args.command;
         } catch (_) {}
-      } else if (typeof msg.content === 'string') {
-        const runMatch = msg.content.match(/\[RUN:\s*([^\]]+)\]/i);
+      } else if (textForRunMatch) {
+        const runMatch = textForRunMatch.match(/\[RUN:\s*([^\]]+)\]/i);
         if (runMatch) cmdToRun = runMatch[1].trim();
       }
 
+      if (cmdToRun && cleanContent) {
+        const note = cleanContent.replace(/\[RUN:\s*[^\]]+\]/gi, '').trim();
+        if (note) {
+          emit({ type: 'thought_note', step: step + 1, text: note });
+        }
+      }
+
       if (!cmdToRun) {
+        const finalReply = cleanContent || msg.content || '';
+        if (isStreaming) {
+          emit({ type: 'done', reply: finalReply, steps: executedSteps });
+          return res.end();
+        }
         return res.json({
           ok: true,
-          reply: msg.content || '',
+          reply: finalReply,
           steps: executedSteps,
         });
       }
 
       if (!autoExec) {
+        const approvalReply = cleanContent || '';
+        if (isStreaming) {
+          emit({ type: 'needs_approval', pendingCommand: cmdToRun, reply: approvalReply, steps: executedSteps });
+          return res.end();
+        }
         return res.json({
           ok: true,
           needsApproval: true,
           pendingCommand: cmdToRun,
-          reply: msg.content || '',
+          reply: approvalReply,
           steps: executedSteps,
         });
       }
 
+      emit({ type: 'command_start', step: step + 1, command: cmdToRun });
+      const t0 = Date.now();
       let execOut;
       try {
         execOut = await ssh.exec(cmdToRun, 60000, sessionId);
       } catch (err) {
         execOut = { code: 1, stdout: '', stderr: err.message };
       }
+      const durationMs = Date.now() - t0;
 
-      executedSteps.push({ command: cmdToRun, code: execOut.code, stdout: execOut.stdout, stderr: execOut.stderr });
+      executedSteps.push({ command: cmdToRun, code: execOut.code, stdout: execOut.stdout, stderr: execOut.stderr, durationMs });
+      emit({
+        type: 'command_done',
+        step: step + 1,
+        command: cmdToRun,
+        code: execOut.code,
+        stdout: execOut.stdout,
+        stderr: execOut.stderr,
+        durationMs,
+      });
       const toolResult = `exitCode=${execOut.code}\nSTDOUT:\n${(execOut.stdout || '').slice(0, 4000)}\nSTDERR:\n${(execOut.stderr || '').slice(0, 2000)}`;
 
       if (toolCall) {
@@ -1072,12 +1215,21 @@ app.post('/api/ai/chat', async (req, res) => {
       }
     }
 
+    const limitReply = 'Достигнут лимит шагов выполнения команд за один запрос.';
+    if (isStreaming) {
+      emit({ type: 'done', reply: limitReply, steps: executedSteps });
+      return res.end();
+    }
     res.json({
       ok: true,
-      reply: 'Достигнут лимит шагов выполнения команд за один запрос.',
+      reply: limitReply,
       steps: executedSteps,
     });
   } catch (err) {
+    if (isStreaming && res.headersSent) {
+      emit({ type: 'error', error: err.message || 'Ошибка AI-агента' });
+      return res.end();
+    }
     res.status(500).json({ ok: false, error: err.message || 'Ошибка AI-агента' });
   }
 });

@@ -11,6 +11,8 @@ class SSHSession {
     this.connected = false;
     this.connecting = false;
     this.lastError = null;
+    this.staticInfo = null;
+    this.prevCpuStat = null;
     this.config = {
       host: process.env.SSH_HOST || '',
       port: Number(process.env.SSH_PORT || 22),
@@ -69,6 +71,8 @@ class SSHManager {
     }
     s.connected = false;
     s.connecting = false;
+    s.staticInfo = null;
+    s.prevCpuStat = null;
   }
 
   connect({ sessionId = 'default', host, port, username, password, passphrase, useKey = true } = {}) {
@@ -323,26 +327,87 @@ class SSHManager {
         stream.write(initialCommand + '\n');
       }
 
-      stream.on('data', (data) => {
-        if (ws.readyState === 1) {
-          ws.send(JSON.stringify({ type: 'data', data: data.toString('utf8') }));
-        }
-      });
+      let pendingChunks = [];
+      let pendingBytes = 0;
+      let flushTimer = null;
+      let paused = false;
+      let resumeTimer = null;
 
-      stream.stderr.on('data', (data) => {
-        if (ws.readyState === 1) {
-          ws.send(JSON.stringify({ type: 'data', data: data.toString('utf8') }));
+      const clearTimers = () => {
+        if (flushTimer) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
         }
-      });
+        if (resumeTimer) {
+          clearInterval(resumeTimer);
+          resumeTimer = null;
+        }
+      };
+
+      const flush = () => {
+        if (flushTimer) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        if (pendingChunks.length === 0 || ws.readyState !== 1) return;
+        const buf = pendingChunks.length === 1 ? pendingChunks[0] : Buffer.concat(pendingChunks, pendingBytes);
+        pendingChunks = [];
+        pendingBytes = 0;
+        ws.send(buf);
+      };
+
+      const checkBackpressure = () => {
+        if (ws.bufferedAmount > 256 * 1024 && !paused) {
+          paused = true;
+          try { stream.pause(); } catch (_) {}
+          if (!resumeTimer) {
+            resumeTimer = setInterval(() => {
+              if (ws.readyState !== 1) {
+                clearInterval(resumeTimer);
+                resumeTimer = null;
+                return;
+              }
+              if (ws.bufferedAmount < 64 * 1024) {
+                paused = false;
+                clearInterval(resumeTimer);
+                resumeTimer = null;
+                try { stream.resume(); } catch (_) {}
+              }
+            }, 20);
+          }
+        }
+      };
+
+      const enqueue = (data) => {
+        if (ws.readyState !== 1) return;
+        const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
+        pendingChunks.push(chunk);
+        pendingBytes += chunk.length;
+        checkBackpressure();
+        if (pendingBytes >= 16384) {
+          flush();
+        } else if (!flushTimer) {
+          flushTimer = setTimeout(flush, 8);
+        }
+      };
+
+      stream.on('data', enqueue);
+      stream.stderr.on('data', enqueue);
 
       stream.on('close', () => {
+        flush();
+        clearTimers();
         if (ws.readyState === 1) {
           ws.send(JSON.stringify({ type: 'exit' }));
           ws.close();
         }
       });
 
-      ws.on('message', (raw) => {
+      ws.on('message', (raw, isBinary) => {
+        if (isBinary) {
+          stream.write(raw);
+          return;
+        }
         try {
           const msg = JSON.parse(raw.toString('utf8'));
           if (msg.type === 'input' && typeof msg.data === 'string') {
@@ -354,6 +419,7 @@ class SSHManager {
       });
 
       ws.on('close', () => {
+        clearTimers();
         try {
           stream.end();
         } catch (_) {}

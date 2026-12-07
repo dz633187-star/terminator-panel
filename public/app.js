@@ -937,16 +937,22 @@ function renderComposeStacks() {
         <td class="mono">${st.containers.map((c) => escapeHtml(c.composeService || c.name)).join(', ')}</td>
         <td>
           <div class="row-actions">
-            <button class="btn btn-primary btn-sm" onclick="composeAction('${escapeHtml(st.project)}','${escapeHtml(st.workDir)}','up')">Up</button>
-            <button class="btn btn-secondary btn-sm" onclick="composeAction('${escapeHtml(st.project)}','${escapeHtml(st.workDir)}','restart')">Рестарт</button>
-            <button class="btn btn-secondary btn-sm" onclick="composeAction('${escapeHtml(st.project)}','${escapeHtml(st.workDir)}','pull')">Pull & Update</button>
-            <button class="btn btn-danger btn-sm" onclick="composeAction('${escapeHtml(st.project)}','${escapeHtml(st.workDir)}','down')">Down</button>
+            <button type="button" class="btn btn-primary btn-sm" data-compose-action="up" data-project="${escapeHtml(st.project)}" data-workdir="${escapeHtml(st.workDir)}">Up</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-compose-action="restart" data-project="${escapeHtml(st.project)}" data-workdir="${escapeHtml(st.workDir)}">Рестарт</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-compose-action="pull" data-project="${escapeHtml(st.project)}" data-workdir="${escapeHtml(st.workDir)}">Pull & Update</button>
+            <button type="button" class="btn btn-danger btn-sm" data-compose-action="down" data-project="${escapeHtml(st.project)}" data-workdir="${escapeHtml(st.workDir)}">Down</button>
           </div>
         </td>
       </tr>`;
     })
     .join('');
 }
+
+$('#composeTableBody').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-compose-action]');
+  if (!btn) return;
+  window.composeAction(btn.dataset.project, btn.dataset.workdir, btn.dataset.composeAction);
+});
 
 window.composeAction = async (project, workDir, action) => {
   if (!workDir) return toast('Неизвестна папка Compose-проекта', 'err');
@@ -1117,7 +1123,7 @@ $('#btnDockerPrune').addEventListener('click', async () => {
   }
 });
 
-// --- SSH Terminal (xterm.js + WebSocket) ---
+// --- SSH Terminal (xterm.js + WebGL + binary WebSocket) ---
 function createTerminalTab(title, initialCmd = '') {
   const id = `term-${++state.termCounter}`;
   const label = title || `SSH #${state.termCounter}`;
@@ -1129,6 +1135,9 @@ function createTerminalTab(title, initialCmd = '') {
 
   const term = new window.Terminal({
     cursorBlink: true,
+    scrollback: 3000,
+    fastScrollModifier: 'alt',
+    smoothScrollDuration: 0,
     fontSize: 13.5,
     fontFamily: "'JetBrains Mono', Consolas, monospace",
     theme: {
@@ -1142,7 +1151,17 @@ function createTerminalTab(title, initialCmd = '') {
   term.loadAddon(fitAddon);
   term.open(pane);
 
-  const tabObj = { id, deviceTabId: state.activeDeviceTabId, label, term, fitAddon, ws: null, pane };
+  if (window.WebglAddon && window.WebglAddon.WebglAddon) {
+    try {
+      const webglAddon = new window.WebglAddon.WebglAddon();
+      webglAddon.onContextLoss(() => {
+        try { webglAddon.dispose(); } catch (_) {}
+      });
+      term.loadAddon(webglAddon);
+    } catch (_) {}
+  }
+
+  const tabObj = { id, deviceTabId: state.activeDeviceTabId, label, term, fitAddon, ws: null, pane, closing: false, exitShown: false };
   state.termTabs.push(tabObj);
   activateTerminalTab(id);
 
@@ -1162,14 +1181,20 @@ function connectTerminalWs(tabObj, initialCmd = '') {
   const rows = tabObj.term.rows || 30;
   const qs = new URLSearchParams({ cols, rows, cmd: initialCmd, sessionId: tabObj.deviceTabId || 'default' });
   const ws = new WebSocket(`${proto}://${location.host}/ws/ssh?${qs.toString()}`);
+  ws.binaryType = 'arraybuffer';
   tabObj.ws = ws;
 
   ws.onmessage = (ev) => {
+    if (ev.data instanceof ArrayBuffer) {
+      tabObj.term.write(new Uint8Array(ev.data));
+      return;
+    }
     try {
       const msg = JSON.parse(ev.data);
       if (msg.type === 'data') tabObj.term.write(msg.data);
       else if (msg.type === 'error') tabObj.term.writeln(`\r\n\x1b[31m${msg.message}\x1b[0m`);
       else if (msg.type === 'exit') {
+        tabObj.exitShown = true;
         tabObj.term.writeln('\r\n\x1b[90m[Сессия завершена]\x1b[0m');
         if (state.connected && tabObj.deviceTabId === state.activeDeviceTabId) {
           api('/api/status').then((st) => {
@@ -1178,6 +1203,13 @@ function connectTerminalWs(tabObj, initialCmd = '') {
         }
       }
     } catch (_) {}
+  };
+
+  ws.onclose = () => {
+    if (!tabObj.closing && !tabObj.exitShown && state.connected) {
+      tabObj.exitShown = true;
+      tabObj.term.writeln('\r\n\x1b[90m[Соединение закрыто]\x1b[0m');
+    }
   };
 
   tabObj.term.onData((data) => {
@@ -1211,12 +1243,15 @@ function closeTerminalTab(id) {
   const idx = state.termTabs.findIndex((t) => t.id === id);
   if (idx === -1) return;
   const [tab] = state.termTabs.splice(idx, 1);
+  tab.closing = true;
   try { tab.ws?.close(); } catch (_) {}
   tab.term.dispose();
   tab.pane.remove();
-  if (state.activeTermId === id && state.termTabs.length > 0) {
-    activateTerminalTab(state.termTabs[state.termTabs.length - 1].id);
+  const remaining = state.termTabs.filter((t) => t.deviceTabId === state.activeDeviceTabId);
+  if (state.activeTermId === id && remaining.length > 0) {
+    activateTerminalTab(remaining[remaining.length - 1].id);
   } else {
+    if (state.activeTermId === id) state.activeTermId = null;
     renderTermTabs();
   }
 }
@@ -1254,10 +1289,21 @@ $$('.quick-cmds .btn-chip').forEach((btn) => {
   });
 });
 
-window.addEventListener('resize', () => {
-  const active = state.termTabs.find((t) => t.id === state.activeTermId);
-  if (active) active.fitAddon.fit();
-});
+let termFitTimer = null;
+function scheduleTerminalFit() {
+  clearTimeout(termFitTimer);
+  termFitTimer = setTimeout(() => {
+    const active = state.termTabs.find((t) => t.id === state.activeTermId && t.deviceTabId === state.activeDeviceTabId);
+    if (active && active.pane.classList.contains('active')) {
+      active.fitAddon.fit();
+    }
+  }, 100);
+}
+
+window.addEventListener('resize', scheduleTerminalFit);
+if (typeof ResizeObserver !== 'undefined' && $('#terminalStage')) {
+  new ResizeObserver(scheduleTerminalFit).observe($('#terminalStage'));
+}
 
 // --- Modal & Topbar Controls ---
 $('#btnConnectModal').addEventListener('click', () => {
@@ -1390,7 +1436,7 @@ function renderSftp() {
         <td class="mono">
           ${
             isDir
-              ? `<button class="btn-link mono" onclick="loadSftpDir('${escapeHtml(fullPath)}')">📁 ${escapeHtml(item.name)}</button>`
+              ? `<button type="button" class="btn-link mono" data-sftp-action="dir" data-path="${escapeHtml(fullPath)}">📁 ${escapeHtml(item.name)}</button>`
               : `<span>📄 ${escapeHtml(item.name)}</span>`
           }
         </td>
@@ -1400,17 +1446,26 @@ function renderSftp() {
           <div class="row-actions">
             ${
               !isDir
-                ? `<button class="btn btn-secondary btn-sm" onclick="openSftpFile('${escapeHtml(fullPath)}')">Редактор</button>
+                ? `<button type="button" class="btn btn-secondary btn-sm" data-sftp-action="edit" data-path="${escapeHtml(fullPath)}">Редактор</button>
                    <a class="btn btn-ghost btn-sm" href="/api/sftp/download?path=${encodeURIComponent(fullPath)}&sessionId=${encodeURIComponent(state.activeDeviceTabId || 'default')}">Скачать</a>`
                 : ''
             }
-            <button class="btn btn-danger btn-sm" onclick="deleteSftpItem('${escapeHtml(fullPath)}','${item.type}','${escapeHtml(item.name)}')">Удалить</button>
+            <button type="button" class="btn btn-danger btn-sm" data-sftp-action="delete" data-path="${escapeHtml(fullPath)}" data-type="${escapeHtml(item.type)}" data-name="${escapeHtml(item.name)}">Удалить</button>
           </div>
         </td>
       </tr>`;
     })
     .join('');
 }
+
+$('#sftpTableBody').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-sftp-action]');
+  if (!btn) return;
+  const action = btn.dataset.sftpAction;
+  if (action === 'dir') loadSftpDir(btn.dataset.path);
+  else if (action === 'edit') window.openSftpFile(btn.dataset.path);
+  else if (action === 'delete') window.deleteSftpItem(btn.dataset.path, btn.dataset.type, btn.dataset.name);
+});
 
 window.loadSftpDir = loadSftpDir;
 
@@ -1637,23 +1692,35 @@ function renderPasswords() {
         </td>
         <td class="mono">
           <span>${escapeHtml(p.username)}</span>
-          <button class="btn btn-ghost btn-sm" style="margin-left:6px" onclick="copyText('${escapeHtml(p.username)}')">Копировать</button>
+          <button type="button" class="btn btn-ghost btn-sm" style="margin-left:6px" data-pass-action="copy-user" data-id="${escapeHtml(p.id)}">Копировать</button>
         </td>
         <td class="mono">
           <span>${shown ? escapeHtml(p.password) : '••••••••••••'}</span>
-          <button class="btn btn-ghost btn-sm" style="margin-left:6px" onclick="toggleRevealPass('${p.id}')">${shown ? 'Скрыть' : 'Показать'}</button>
-          <button class="btn btn-ghost btn-sm" onclick="copyText('${escapeHtml(p.password)}')">Копировать</button>
+          <button type="button" class="btn btn-ghost btn-sm" style="margin-left:6px" data-pass-action="toggle" data-id="${escapeHtml(p.id)}">${shown ? 'Скрыть' : 'Показать'}</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-pass-action="copy-pass" data-id="${escapeHtml(p.id)}">Копировать</button>
         </td>
         <td>${escapeHtml(p.note || '—')}</td>
         <td>
           <div class="row-actions">
-            <button class="btn btn-danger btn-sm" onclick="deletePassword('${p.id}')">Удалить</button>
+            <button type="button" class="btn btn-danger btn-sm" data-pass-action="delete" data-id="${escapeHtml(p.id)}">Удалить</button>
           </div>
         </td>
       </tr>`;
     })
     .join('');
 }
+
+$('#passTableBody').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-pass-action]');
+  if (!btn) return;
+  const id = btn.dataset.id;
+  const action = btn.dataset.passAction;
+  const entry = state.passwords.find((x) => x.id === id);
+  if (action === 'copy-user' && entry) copyText(entry.username);
+  else if (action === 'toggle') window.toggleRevealPass(id);
+  else if (action === 'copy-pass' && entry) copyText(entry.password);
+  else if (action === 'delete') window.deletePassword(id);
+});
 
 window.toggleRevealPass = (id) => {
   if (state.revealedPasswords.has(id)) state.revealedPasswords.delete(id);
@@ -2064,60 +2131,304 @@ function appendAiMessage(role, html) {
   return div;
 }
 
-function renderAiStepsHtml(steps) {
-  if (!steps || steps.length === 0) return '';
-  return steps
-    .map(
-      (st) => `
-    <div class="ai-cmd-block mono">
-      <div class="ai-cmd-head">
-        <span>$ ${escapeHtml(st.command)}</span>
-        <span class="badge ${st.code === 0 ? 'badge-ok' : 'badge-bad'}">exit ${st.code}</span>
-      </div>
-      <pre class="ai-cmd-out">${escapeHtml((st.stdout || '') + (st.stderr ? '\n' + st.stderr : '') || '(нет вывода)')}</pre>
-    </div>`
-    )
-    .join('');
+function formatTraceTime(ts) {
+  const d = ts ? new Date(ts) : new Date();
+  return d.toLocaleTimeString('ru-RU', { hour12: false });
+}
+
+function createApprovalBlock(pendingCommand) {
+  const block = document.createElement('div');
+  block.className = 'ai-cmd-block mono';
+
+  const head = document.createElement('div');
+  head.className = 'ai-cmd-head';
+  const titleSpan = document.createElement('span');
+  titleSpan.textContent = `Запрос на выполнение: $ ${pendingCommand}`;
+  head.appendChild(titleSpan);
+  block.appendChild(head);
+
+  const actions = document.createElement('div');
+  actions.className = 'ai-approval-actions';
+
+  const btnApprove = document.createElement('button');
+  btnApprove.type = 'button';
+  btnApprove.className = 'btn btn-primary btn-sm';
+  btnApprove.textContent = 'Выполнить';
+
+  const btnReject = document.createElement('button');
+  btnReject.type = 'button';
+  btnReject.className = 'btn btn-ghost btn-sm';
+  btnReject.textContent = 'Отклонить';
+
+  let handled = false;
+  btnApprove.addEventListener('click', async () => {
+    if (handled) return;
+    handled = true;
+    btnApprove.disabled = true;
+    btnReject.disabled = true;
+    actions.textContent = 'Выполняется...';
+    await sendAiRequest(pendingCommand);
+  });
+
+  btnReject.addEventListener('click', () => {
+    if (handled) return;
+    handled = true;
+    btnApprove.disabled = true;
+    btnReject.disabled = true;
+    actions.textContent = 'Отменено пользователем';
+  });
+
+  actions.appendChild(btnApprove);
+  actions.appendChild(btnReject);
+  block.appendChild(actions);
+  return block;
+}
+
+function createLiveCmdCard(cmd) {
+  const card = document.createElement('div');
+  card.className = 'ai-cmd-block mono';
+
+  const head = document.createElement('div');
+  head.className = 'ai-cmd-head';
+
+  const cmdSpan = document.createElement('span');
+  cmdSpan.textContent = `$ ${cmd}`;
+
+  const badge = document.createElement('span');
+  badge.className = 'badge badge-run';
+  badge.textContent = 'выполняется...';
+
+  head.appendChild(cmdSpan);
+  head.appendChild(badge);
+
+  const pre = document.createElement('pre');
+  pre.className = 'ai-cmd-out';
+  pre.textContent = 'Ожидание вывода...';
+
+  card.appendChild(head);
+  card.appendChild(pre);
+  return { card, badge, pre };
 }
 
 async function sendAiRequest(approvedCommand = null) {
   const btn = $('#btnAiSend');
   btn.disabled = true;
   btn.textContent = 'Думает...';
+
+  const box = $('#aiChatBox');
+  const msgEl = appendAiMessage(
+    'assistant',
+    `
+    <details class="ai-trace" open>
+      <summary class="ai-trace-summary">
+        <span class="ai-trace-dot running"></span>
+        <span class="ai-trace-title">Запуск AI-агента...</span>
+      </summary>
+      <div class="ai-trace-list"></div>
+    </details>
+    <div class="ai-steps-live"></div>
+    <div class="ai-reply-body"></div>`
+  );
+
+  const traceDetails = msgEl.querySelector('.ai-trace');
+  const traceDot = msgEl.querySelector('.ai-trace-dot');
+  const traceTitle = msgEl.querySelector('.ai-trace-title');
+  const traceList = msgEl.querySelector('.ai-trace-list');
+  const stepsLive = msgEl.querySelector('.ai-steps-live');
+  const replyBody = msgEl.querySelector('.ai-reply-body');
+
+  let traceCount = 0;
+  const openCmdCards = new Map();
+
+  const scrollBottom = () => {
+    box.scrollTop = box.scrollHeight;
+  };
+
+  const addTraceItem = (ts, text, extraClass = '') => {
+    traceCount += 1;
+    const item = document.createElement('div');
+    item.className = `ai-trace-item${extraClass ? ' ' + extraClass : ''}`;
+    const tsSpan = document.createElement('span');
+    tsSpan.className = 'ai-trace-ts mono';
+    tsSpan.textContent = `[${formatTraceTime(ts)}]`;
+    const bodySpan = document.createElement('span');
+    bodySpan.textContent = text;
+    item.appendChild(tsSpan);
+    item.appendChild(bodySpan);
+    traceList.appendChild(item);
+    scrollBottom();
+  };
+
+  const addThinkingBlock = (ts, label, text) => {
+    traceCount += 1;
+    const wrap = document.createElement('div');
+    wrap.className = 'ai-trace-thinking';
+    const head = document.createElement('div');
+    head.className = 'ai-trace-thinking-head';
+    head.textContent = `[${formatTraceTime(ts)}] ${label}`;
+    const body = document.createElement('div');
+    body.className = 'ai-trace-thinking-body';
+    body.textContent = text;
+    wrap.appendChild(head);
+    wrap.appendChild(body);
+    traceList.appendChild(wrap);
+    scrollBottom();
+  };
+
+  const finishTrace = (summaryText, isError = false) => {
+    traceDot.classList.remove('running');
+    if (isError) traceDot.classList.add('error');
+    traceTitle.textContent = summaryText;
+  };
+
+  const handleEvent = (ev) => {
+    if (!ev || !ev.type) return;
+    if (ev.type === 'step') {
+      traceTitle.textContent = ev.message || `Шаг ${ev.step}...`;
+      addTraceItem(ev.ts, ev.message || `Шаг ${ev.step}: запрос к модели`);
+    } else if (ev.type === 'thinking') {
+      addThinkingBlock(ev.ts, `Мысли модели (шаг ${ev.step}):`, ev.text || '');
+    } else if (ev.type === 'thought_note') {
+      addThinkingBlock(ev.ts, `План действия (шаг ${ev.step}):`, ev.text || '');
+    } else if (ev.type === 'command_start') {
+      addTraceItem(ev.ts, `Выполнение: $ ${ev.command}`);
+      const liveCard = createLiveCmdCard(ev.command);
+      stepsLive.appendChild(liveCard.card);
+      openCmdCards.set(`${ev.step}:${ev.command}`, liveCard);
+      scrollBottom();
+    } else if (ev.type === 'command_done') {
+      const key = `${ev.step}:${ev.command}`;
+      const liveCard = openCmdCards.get(key);
+      const durText = typeof ev.durationMs === 'number' ? `, ${ev.durationMs}ms` : '';
+      if (liveCard) {
+        liveCard.badge.className = `badge ${ev.code === 0 ? 'badge-ok' : 'badge-bad'}`;
+        liveCard.badge.textContent = `exit ${ev.code}${durText}`;
+        const combinedOut = (ev.stdout || '') + (ev.stderr ? '\n' + ev.stderr : '');
+        liveCard.pre.textContent = combinedOut || '(нет вывода)';
+        openCmdCards.delete(key);
+      }
+      addTraceItem(
+        ev.ts,
+        `Завершено: $ ${ev.command} → exit ${ev.code}${durText}`,
+        ev.code === 0 ? '' : 'ai-trace-err'
+      );
+    } else if (ev.type === 'needs_approval') {
+      if (ev.reply) {
+        const textDiv = document.createElement('div');
+        textDiv.textContent = ev.reply;
+        replyBody.appendChild(textDiv);
+        state.aiMessages.push({ role: 'assistant', content: ev.reply });
+      }
+      if (ev.pendingCommand) {
+        replyBody.appendChild(createApprovalBlock(ev.pendingCommand));
+      }
+      finishTrace(`Ожидает подтверждения (${traceCount} событий)`);
+      scrollBottom();
+    } else if (ev.type === 'done') {
+      if (ev.reply) {
+        const textDiv = document.createElement('div');
+        textDiv.textContent = ev.reply;
+        replyBody.appendChild(textDiv);
+        state.aiMessages.push({ role: 'assistant', content: ev.reply });
+      } else if (!stepsLive.children.length) {
+        const textDiv = document.createElement('div');
+        textDiv.textContent = '(Готово)';
+        replyBody.appendChild(textDiv);
+      }
+      finishTrace(`Лог работы агента (${traceCount} событий)`);
+      if (traceCount === 0) traceDetails.open = false;
+      scrollBottom();
+    } else if (ev.type === 'error') {
+      addTraceItem(ev.ts, `Ошибка: ${ev.error || 'Неизвестная ошибка'}`, 'ai-trace-err');
+      const errDiv = document.createElement('div');
+      errDiv.style.color = '#fca5a5';
+      errDiv.textContent = `Ошибка: ${ev.error || 'Неизвестная ошибка'}`;
+      replyBody.appendChild(errDiv);
+      finishTrace(`Ошибка выполнения (${traceCount} событий)`, true);
+      scrollBottom();
+    }
+  };
+
   try {
-    const res = await api('/api/ai/chat', {
+    const resp = await fetch('/api/ai/chat', {
       method: 'POST',
-      body: JSON.stringify({ messages: state.aiMessages, approvedCommand }),
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Session-Id': state.activeDeviceTabId || 'default',
+        Accept: 'application/x-ndjson',
+      },
+      body: JSON.stringify({ messages: state.aiMessages, approvedCommand, stream: true }),
     });
 
-    let bodyHtml = renderAiStepsHtml(res.steps);
-    if (res.reply) {
-      bodyHtml += `<div>${escapeHtml(res.reply)}</div>`;
-      state.aiMessages.push({ role: 'assistant', content: res.reply });
+    if (!resp.ok) {
+      let errData = {};
+      try {
+        errData = await resp.json();
+      } catch (_) {}
+      if (resp.status === 401 || errData.code === 'NOT_CONNECTED') {
+        markDisconnected('SSH соединение разорвано');
+      }
+      throw new Error(errData.error || `HTTP ${resp.status}`);
     }
-    if (res.needsApproval && res.pendingCommand) {
-      bodyHtml += `
-        <div class="ai-cmd-block mono">
-          <div class="ai-cmd-head"><span>Запрос на выполнение: $ ${escapeHtml(res.pendingCommand)}</span></div>
-          <div style="display:flex;gap:8px;margin-top:6px">
-            <button class="btn btn-primary btn-sm" onclick="approveAiCommand(this, '${escapeHtml(res.pendingCommand)}')">Выполнить</button>
-            <button class="btn btn-ghost btn-sm" onclick="this.parentElement.innerHTML='Отменено пользователем'">Отклонить</button>
-          </div>
-        </div>`;
+
+    const contentType = resp.headers.get('content-type') || '';
+    if (!contentType.includes('application/x-ndjson') || !resp.body) {
+      const res = await resp.json();
+      if (Array.isArray(res.steps)) {
+        res.steps.forEach((st, idx) => {
+          handleEvent({ type: 'command_start', step: idx + 1, command: st.command });
+          handleEvent({ type: 'command_done', step: idx + 1, ...st });
+        });
+      }
+      if (res.needsApproval && res.pendingCommand) {
+        handleEvent({ type: 'needs_approval', reply: res.reply, pendingCommand: res.pendingCommand });
+      } else {
+        handleEvent({ type: 'done', reply: res.reply });
+      }
+      return;
     }
-    appendAiMessage('assistant', bodyHtml || '<div>(Готово)</div>');
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          handleEvent(JSON.parse(trimmed));
+        } catch (_) {}
+      }
+    }
+
+    const tail = buffer.trim();
+    if (tail) {
+      try {
+        handleEvent(JSON.parse(tail));
+      } catch (_) {}
+    }
+
+    if (traceDot.classList.contains('running')) {
+      finishTrace(`Лог работы агента (${traceCount} событий)`);
+    }
   } catch (err) {
-    appendAiMessage('assistant', `<div style="color:#fca5a5">Ошибка: ${escapeHtml(err.message)}</div>`);
+    addTraceItem(Date.now(), `Ошибка: ${err.message}`, 'ai-trace-err');
+    const errDiv = document.createElement('div');
+    errDiv.style.color = '#fca5a5';
+    errDiv.textContent = `Ошибка: ${err.message}`;
+    replyBody.appendChild(errDiv);
+    finishTrace(`Ошибка (${traceCount} событий)`, true);
   } finally {
     btn.disabled = false;
     btn.textContent = 'Отправить';
   }
 }
-
-window.approveAiCommand = async (btnEl, cmd) => {
-  btnEl.parentElement.innerHTML = 'Выполняется...';
-  await sendAiRequest(cmd);
-};
 
 $('#aiChatForm').addEventListener('submit', async (e) => {
   e.preventDefault();

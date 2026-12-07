@@ -1,6 +1,6 @@
 {
   "name": "terminator-dashboard",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "Control panel for terminator@192.168.1.25 (SSH, Docker, Sites)",
   "main": "main.js",
   "scripts": {
@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",
+    "@xterm/addon-webgl": "^0.18.0",
     "@xterm/xterm": "^5.5.0",
     "express": "^4.21.2",
     "ssh2": "^1.16.0",
