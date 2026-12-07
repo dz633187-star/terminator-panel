@@ -886,6 +886,195 @@ app.post('/api/settings', (req, res) => {
   res.json({ ok: true, settings: updated });
 });
 
+// --- AI Agent (LM Studio / OpenAI-compatible API + SSH tool execution) ---
+function normalizeAiBaseUrl(raw) {
+  const base = String(raw || 'http://127.0.0.1:1234/v1').trim().replace(/\/+$/, '');
+  return base.endsWith('/v1') ? base : `${base}/v1`;
+}
+
+app.get('/api/ai/models', async (req, res) => {
+  try {
+    const settings = readJson(SETTINGS_FILE, {});
+    const baseUrl = normalizeAiBaseUrl(req.query.baseUrl || settings.aiBaseUrl);
+    const apiKey = String(req.query.apiKey ?? settings.aiApiKey ?? '').trim();
+    const headers = { 'Content-Type': 'application/json' };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+    const resp = await fetch(`${baseUrl}/models`, { headers, signal: AbortSignal.timeout(8000) });
+    if (!resp.ok) {
+      const txt = await resp.text();
+      return res.status(resp.status).json({ ok: false, error: txt || `HTTP ${resp.status}` });
+    }
+    const data = await resp.json();
+    const models = (data.data || []).map((m) => m.id).filter(Boolean);
+    res.json({ ok: true, models });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message || 'Не удалось получить список моделей' });
+  }
+});
+
+async function callLlmCompletions({ baseUrl, apiKey, model, messages, useTools = true }) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+  const body = {
+    model: model || 'local-model',
+    messages,
+    temperature: 0.2,
+  };
+  if (useTools) {
+    body.tools = [
+      {
+        type: 'function',
+        function: {
+          name: 'run_ssh_command',
+          description: 'Execute a bash command on the connected Linux server via SSH and return stdout, stderr, and exit code.',
+          parameters: {
+            type: 'object',
+            properties: {
+              command: { type: 'string', description: 'Shell command to execute on the Linux server' },
+            },
+            required: ['command'],
+          },
+        },
+      },
+    ];
+    body.tool_choice = 'auto';
+  }
+
+  let resp = await fetch(`${baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(90000),
+  });
+
+  // Fallback if local model/server rejects OpenAI `tools` parameter
+  if (!resp.ok && useTools && (resp.status === 400 || resp.status === 422)) {
+    delete body.tools;
+    delete body.tool_choice;
+    resp = await fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(90000),
+    });
+  }
+
+  if (!resp.ok) {
+    const errText = await resp.text();
+    throw new Error(`LLM API ${resp.status}: ${errText.slice(0, 300)}`);
+  }
+  return resp.json();
+}
+
+app.post('/api/ai/chat', async (req, res) => {
+  const sessionId = getSessionId(req);
+  const s = ssh.getSession(sessionId);
+  if (!s.connected) {
+    return res.status(401).json({ ok: false, code: 'NOT_CONNECTED', error: 'Сначала подключитесь по SSH к серверу' });
+  }
+
+  try {
+    const settings = readJson(SETTINGS_FILE, {});
+    const baseUrl = normalizeAiBaseUrl(settings.aiBaseUrl);
+    const apiKey = String(settings.aiApiKey || '').trim();
+    const model = String(settings.aiModel || '').trim();
+    const autoExec = settings.aiAutoExec !== false;
+
+    const userMessages = Array.isArray(req.body?.messages) ? req.body.messages : [];
+    const approvedCommand = req.body?.approvedCommand ? String(req.body.approvedCommand) : null;
+
+    const sysPrompt = {
+      role: 'system',
+      content:
+        `Ты — AI-ассистент системного администратора Linux-сервера (${s.config.username}@${s.config.host}). ` +
+        `У тебя есть инструмент run_ssh_command для выполнения команд на сервере. ` +
+        `Если модель не поддерживает function calling, можешь написать ровно одну строку вида [RUN: команда] и дождаться результата. ` +
+        `Выполняй запросы пользователя (например, установка пакетов через apt/sudo, проверка логов, docker, настройка сервисов), ` +
+        `проверяй результат и отвечай кратко на русском языке.`,
+    };
+
+    const conversation = [sysPrompt, ...userMessages];
+    const executedSteps = [];
+
+    if (approvedCommand) {
+      let execOut;
+      try {
+        execOut = await ssh.exec(approvedCommand, 60000, sessionId);
+      } catch (err) {
+        execOut = { code: 1, stdout: '', stderr: err.message };
+      }
+      const outText = `exitCode=${execOut.code}\nSTDOUT:\n${(execOut.stdout || '').slice(0, 4000)}\nSTDERR:\n${(execOut.stderr || '').slice(0, 2000)}`;
+      executedSteps.push({ command: approvedCommand, code: execOut.code, stdout: execOut.stdout, stderr: execOut.stderr });
+      conversation.push({ role: 'user', content: `Результат выполнения команды \`${approvedCommand}\`:\n${outText}` });
+    }
+
+    for (let step = 0; step < 6; step++) {
+      const completion = await callLlmCompletions({ baseUrl, apiKey, model, messages: conversation });
+      const msg = completion.choices?.[0]?.message;
+      if (!msg) throw new Error('Пустой ответ от LLM API');
+
+      const toolCall = msg.tool_calls?.[0];
+      let cmdToRun = null;
+
+      if (toolCall && toolCall.function?.name === 'run_ssh_command') {
+        try {
+          const args = JSON.parse(toolCall.function.arguments || '{}');
+          cmdToRun = args.command;
+        } catch (_) {}
+      } else if (typeof msg.content === 'string') {
+        const runMatch = msg.content.match(/\[RUN:\s*([^\]]+)\]/i);
+        if (runMatch) cmdToRun = runMatch[1].trim();
+      }
+
+      if (!cmdToRun) {
+        return res.json({
+          ok: true,
+          reply: msg.content || '',
+          steps: executedSteps,
+        });
+      }
+
+      if (!autoExec) {
+        return res.json({
+          ok: true,
+          needsApproval: true,
+          pendingCommand: cmdToRun,
+          reply: msg.content || '',
+          steps: executedSteps,
+        });
+      }
+
+      let execOut;
+      try {
+        execOut = await ssh.exec(cmdToRun, 60000, sessionId);
+      } catch (err) {
+        execOut = { code: 1, stdout: '', stderr: err.message };
+      }
+
+      executedSteps.push({ command: cmdToRun, code: execOut.code, stdout: execOut.stdout, stderr: execOut.stderr });
+      const toolResult = `exitCode=${execOut.code}\nSTDOUT:\n${(execOut.stdout || '').slice(0, 4000)}\nSTDERR:\n${(execOut.stderr || '').slice(0, 2000)}`;
+
+      if (toolCall) {
+        conversation.push(msg);
+        conversation.push({ role: 'tool', tool_call_id: toolCall.id, content: toolResult });
+      } else {
+        conversation.push({ role: 'assistant', content: msg.content });
+        conversation.push({ role: 'user', content: `Результат выполнения \`${cmdToRun}\`:\n${toolResult}` });
+      }
+    }
+
+    res.json({
+      ok: true,
+      reply: 'Достигнут лимит шагов выполнения команд за один запрос.',
+      steps: executedSteps,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message || 'Ошибка AI-агента' });
+  }
+});
+
 // --- SFTP File Manager ---
 app.get('/api/sftp/list', async (req, res) => {
   const sessionId = getSessionId(req);

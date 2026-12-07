@@ -16,6 +16,11 @@ const state = {
   autoConnect: true,
   theme: 'dark',
   accentColor: '#F59E0B',
+  aiBaseUrl: 'http://127.0.0.1:1234/v1',
+  aiApiKey: '',
+  aiModel: '',
+  aiAutoExec: true,
+  aiMessages: [],
   telemetryTimer: null,
   telemetryBusy: false,
   lastNet: null,
@@ -194,6 +199,10 @@ async function loadAppSettings() {
     if (s.accentColor) state.accentColor = s.accentColor;
     if (s.pollIntervalMs) state.pollIntervalMs = Number(s.pollIntervalMs) || 2000;
     if (typeof s.autoConnect === 'boolean') state.autoConnect = s.autoConnect;
+    if (s.aiBaseUrl !== undefined) state.aiBaseUrl = s.aiBaseUrl;
+    if (s.aiApiKey !== undefined) state.aiApiKey = s.aiApiKey;
+    if (s.aiModel !== undefined) state.aiModel = s.aiModel;
+    if (typeof s.aiAutoExec === 'boolean') state.aiAutoExec = s.aiAutoExec;
     applyAppearance();
   } catch (_) {}
 }
@@ -207,6 +216,10 @@ async function saveAppSettings() {
         accentColor: state.accentColor,
         pollIntervalMs: state.pollIntervalMs,
         autoConnect: state.autoConnect,
+        aiBaseUrl: state.aiBaseUrl,
+        aiApiKey: state.aiApiKey,
+        aiModel: state.aiModel,
+        aiAutoExec: state.aiAutoExec,
       }),
     });
   } catch (_) {}
@@ -1732,6 +1745,11 @@ function applyAppearance() {
   $('#setAccentCustom').value = state.accentColor;
   $('#setPollInterval').value = String(state.pollIntervalMs);
   $('#setAutoConnect').checked = state.autoConnect;
+  if ($('#setAiBaseUrl')) $('#setAiBaseUrl').value = state.aiBaseUrl || 'http://127.0.0.1:1234/v1';
+  if ($('#setAiApiKey')) $('#setAiApiKey').value = state.aiApiKey || '';
+  if ($('#setAiModel')) $('#setAiModel').value = state.aiModel || '';
+  if ($('#setAiAutoExec')) $('#setAiAutoExec').checked = state.aiAutoExec;
+  if ($('#aiModelBadge')) $('#aiModelBadge').textContent = state.aiModel || 'LM Studio / Auto';
   $$('#accentSwatches .swatch').forEach((sw) => {
     sw.classList.toggle('active', sw.dataset.color.toLowerCase() === state.accentColor.toLowerCase());
   });
@@ -1970,6 +1988,164 @@ async function runUpdateInstall() {
 $('#btnUpdateApp').addEventListener('click', runUpdateInstall);
 $('#btnInstallUpdateNow').addEventListener('click', runUpdateInstall);
 $('#btnCheckUpdatesNow').addEventListener('click', () => checkAppUpdate(true));
+
+// --- AI Agent ---
+$('#setAiBaseUrl').addEventListener('change', (e) => {
+  state.aiBaseUrl = e.target.value.trim() || 'http://127.0.0.1:1234/v1';
+  saveAppSettings();
+});
+$('#setAiApiKey').addEventListener('change', (e) => {
+  state.aiApiKey = e.target.value;
+  saveAppSettings();
+});
+$('#setAiModel').addEventListener('change', (e) => {
+  state.aiModel = e.target.value.trim();
+  $('#aiModelBadge').textContent = state.aiModel || 'LM Studio / Auto';
+  saveAppSettings();
+});
+$('#setAiAutoExec').addEventListener('change', (e) => {
+  state.aiAutoExec = e.target.checked;
+  saveAppSettings();
+});
+
+$('#btnLoadAiModels').addEventListener('click', async () => {
+  const btn = $('#btnLoadAiModels');
+  btn.disabled = true;
+  btn.textContent = '...';
+  try {
+    const qs = new URLSearchParams({
+      baseUrl: $('#setAiBaseUrl').value.trim(),
+      apiKey: $('#setAiApiKey').value.trim(),
+    });
+    const res = await api(`/api/ai/models?${qs.toString()}`);
+    const sel = $('#setAiModelsSelect');
+    if (res.models && res.models.length > 0) {
+      sel.innerHTML = res.models.map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');
+      sel.classList.remove('hidden');
+      if (!state.aiModel) {
+        state.aiModel = res.models[0];
+        $('#setAiModel').value = state.aiModel;
+        $('#aiModelBadge').textContent = state.aiModel;
+        saveAppSettings();
+      }
+      toast(`Загружено моделей: ${res.models.length}`);
+    } else {
+      toast('Модели не найдены', 'err');
+    }
+  } catch (err) {
+    toast(err.message, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Загрузить';
+  }
+});
+
+$('#setAiModelsSelect').addEventListener('change', (e) => {
+  state.aiModel = e.target.value;
+  $('#setAiModel').value = state.aiModel;
+  $('#aiModelBadge').textContent = state.aiModel || 'LM Studio / Auto';
+  saveAppSettings();
+});
+
+function appendAiMessage(role, html) {
+  const box = $('#aiChatBox');
+  const div = document.createElement('div');
+  div.className = `ai-msg ${role === 'user' ? 'ai-msg-user' : 'ai-msg-assistant'}`;
+  div.innerHTML = `<div class="ai-msg-role">${role === 'user' ? 'Вы' : 'AI Агент'}</div>${html}`;
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+  return div;
+}
+
+function renderAiStepsHtml(steps) {
+  if (!steps || steps.length === 0) return '';
+  return steps
+    .map(
+      (st) => `
+    <div class="ai-cmd-block mono">
+      <div class="ai-cmd-head">
+        <span>$ ${escapeHtml(st.command)}</span>
+        <span class="badge ${st.code === 0 ? 'badge-ok' : 'badge-bad'}">exit ${st.code}</span>
+      </div>
+      <pre class="ai-cmd-out">${escapeHtml((st.stdout || '') + (st.stderr ? '\n' + st.stderr : '') || '(нет вывода)')}</pre>
+    </div>`
+    )
+    .join('');
+}
+
+async function sendAiRequest(approvedCommand = null) {
+  const btn = $('#btnAiSend');
+  btn.disabled = true;
+  btn.textContent = 'Думает...';
+  try {
+    const res = await api('/api/ai/chat', {
+      method: 'POST',
+      body: JSON.stringify({ messages: state.aiMessages, approvedCommand }),
+    });
+
+    let bodyHtml = renderAiStepsHtml(res.steps);
+    if (res.reply) {
+      bodyHtml += `<div>${escapeHtml(res.reply)}</div>`;
+      state.aiMessages.push({ role: 'assistant', content: res.reply });
+    }
+    if (res.needsApproval && res.pendingCommand) {
+      bodyHtml += `
+        <div class="ai-cmd-block mono">
+          <div class="ai-cmd-head"><span>Запрос на выполнение: $ ${escapeHtml(res.pendingCommand)}</span></div>
+          <div style="display:flex;gap:8px;margin-top:6px">
+            <button class="btn btn-primary btn-sm" onclick="approveAiCommand(this, '${escapeHtml(res.pendingCommand)}')">Выполнить</button>
+            <button class="btn btn-ghost btn-sm" onclick="this.parentElement.innerHTML='Отменено пользователем'">Отклонить</button>
+          </div>
+        </div>`;
+    }
+    appendAiMessage('assistant', bodyHtml || '<div>(Готово)</div>');
+  } catch (err) {
+    appendAiMessage('assistant', `<div style="color:#fca5a5">Ошибка: ${escapeHtml(err.message)}</div>`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Отправить';
+  }
+}
+
+window.approveAiCommand = async (btnEl, cmd) => {
+  btnEl.parentElement.innerHTML = 'Выполняется...';
+  await sendAiRequest(cmd);
+};
+
+$('#aiChatForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const inp = $('#aiInput');
+  const text = inp.value.trim();
+  if (!text) return;
+  if (!state.connected) return toast('Сначала подключитесь к серверу по SSH', 'err');
+  inp.value = '';
+  state.aiMessages.push({ role: 'user', content: text });
+  appendAiMessage('user', `<div>${escapeHtml(text)}</div>`);
+  await sendAiRequest();
+});
+
+$('#aiInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    $('#aiChatForm').requestSubmit();
+  }
+});
+
+$$('.ai-prompt-chip').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    $('#aiInput').value = btn.dataset.prompt;
+    $('#aiChatForm').requestSubmit();
+  });
+});
+
+$('#btnAiClear').addEventListener('click', () => {
+  state.aiMessages = [];
+  $('#aiChatBox').innerHTML = `
+    <div class="ai-msg ai-msg-assistant">
+      <div class="ai-msg-role">AI Агент</div>
+      <div>Чат очищен. Напишите задачу для сервера.</div>
+    </div>`;
+});
 
 // Init
 applyAppearance();
