@@ -1,6 +1,8 @@
 const fs = require('fs');
+const os = require('os');
 const http = require('http');
 const path = require('path');
+const { spawn } = require('child_process');
 const express = require('express');
 const { WebSocketServer } = require('ws');
 const ssh = require('./sshManager');
@@ -47,10 +49,34 @@ function writePasswords(items) {
   writeJson(PASSWORDS_FILE, items);
 }
 
+const diagLogs = [];
+function recordDiagLog(level, source, message) {
+  diagLogs.push({
+    ts: new Date().toISOString(),
+    level: String(level || 'info'),
+    source: String(source || 'app'),
+    message: String(message || '').slice(0, 500),
+  });
+  if (diagLogs.length > 80) {
+    diagLogs.splice(0, diagLogs.length - 80);
+  }
+}
+
+function maskProxyUrl(raw) {
+  if (!raw) return '';
+  try {
+    const u = new URL(String(raw));
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return 'configured';
+  }
+}
+
 function handleApiError(res, err) {
   if (err && err.message === 'NOT_CONNECTED') {
     return res.status(401).json({ ok: false, code: 'NOT_CONNECTED', error: 'Сначала подключитесь по SSH к серверу' });
   }
+  recordDiagLog('error', 'api', err?.message || 'Internal error');
   return res.status(500).json({ ok: false, error: err?.message || 'Internal error' });
 }
 
@@ -89,6 +115,9 @@ app.get('/api/app/update-check', async (_req, res) => {
       hasUpdate,
       downloadUrl: exeAsset?.browser_download_url || '',
       releaseUrl: rel.html_url || '',
+      releaseName: rel.name || '',
+      publishedAt: rel.published_at || '',
+      changelog: rel.body || '',
     });
   } catch (err) {
     res.json({ ok: true, currentVersion: APP_PKG.version, hasUpdate: false, error: err.message });
@@ -111,10 +140,9 @@ app.post('/api/app/update-install', async (req, res) => {
       return res.json({ ok: true, started: true });
     }
     updateProgress = { status: 'downloading', percent: 0, downloadedMb: 0, totalMb: 0, error: '' };
+    recordDiagLog('info', 'updater', `Update download started: ${downloadUrl}`);
     res.json({ ok: true, started: true });
 
-    const os = require('os');
-    const { spawn } = require('child_process');
     const tmpExe = path.join(os.tmpdir(), 'TerminatorPanel-Setup.exe');
     const resp = await fetch(downloadUrl, { headers: { 'User-Agent': 'TerminatorPanel' } });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -142,9 +170,16 @@ app.post('/api/app/update-install', async (req, res) => {
     fs.writeFileSync(tmpExe, Buffer.concat(chunks));
     updateProgress = { ...updateProgress, status: 'launching', percent: 100 };
 
-    spawn('cmd.exe', ['/c', 'start', '', tmpExe], { detached: true, stdio: 'ignore' }).unref();
-    setTimeout(() => process.exit(0), 800);
+    const installDir = process.env.TERMINATOR_APP_DIR || __dirname;
+    recordDiagLog('info', 'updater', `Launching updater for dir: ${installDir}`);
+    spawn(tmpExe, ['--update', '--dir', installDir], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: false,
+    }).unref();
+    setTimeout(() => process.exit(0), 600);
   } catch (err) {
+    recordDiagLog('error', 'updater', err.message || 'Update failed');
     updateProgress = { status: 'error', percent: 0, downloadedMb: 0, totalMb: 0, error: err.message };
   }
 });
@@ -162,8 +197,10 @@ app.post('/api/connect', async (req, res) => {
   const sessionId = getSessionId(req);
   try {
     const status = await ssh.connect({ ...(req.body || {}), sessionId });
+    recordDiagLog('info', 'ssh', `Connected ${status.username}@${status.host}:${status.port} (session=${sessionId})`);
     res.json({ ok: true, ...status });
   } catch (err) {
+    recordDiagLog('error', 'ssh', `Connect failed (${sessionId}): ${err.message}`);
     res.status(400).json({ ok: false, error: err.message || 'Не удалось подключиться по SSH', ...ssh.getStatus(sessionId) });
   }
 });
@@ -171,7 +208,140 @@ app.post('/api/connect', async (req, res) => {
 app.post('/api/disconnect', (req, res) => {
   const sessionId = getSessionId(req);
   ssh.disconnect(sessionId);
+  recordDiagLog('info', 'ssh', `Disconnected session ${sessionId}`);
   res.json({ ok: true, ...ssh.getStatus(sessionId) });
+});
+
+app.get('/api/diagnostics', async (req, res) => {
+  const sessionId = getSessionId(req);
+  const session = ssh.getSession(sessionId);
+  const settings = readJson(SETTINGS_FILE, {});
+  const serversData = readJson(SERVERS_FILE, { items: [] });
+  const passwordsData = readJson(PASSWORDS_FILE, []);
+  const mem = process.memoryUsage();
+  const addr = server.address();
+
+  const sshPingPromise = (async () => {
+    if (!session.connected) {
+      return { ok: false, skipped: true, reason: 'not_connected' };
+    }
+    const t0 = Date.now();
+    try {
+      const out = await ssh.exec('echo pong', 5000, sessionId);
+      return {
+        ok: String(out.stdout || '').trim() === 'pong',
+        latencyMs: Date.now() - t0,
+        error: out.code === 0 ? '' : (out.stderr || `exit ${out.code}`),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - t0,
+        error: err.message || 'SSH ping failed',
+      };
+    }
+  })();
+
+  const githubPromise = (async () => {
+    const t0 = Date.now();
+    try {
+      const resp = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'TerminatorPanel' },
+        signal: AbortSignal.timeout(5000),
+      });
+      let latestTag = '';
+      if (resp.ok) {
+        const rel = await resp.json();
+        latestTag = rel.tag_name || '';
+      }
+      return {
+        ok: resp.ok,
+        status: resp.status,
+        latencyMs: Date.now() - t0,
+        latestTag,
+        error: resp.ok ? '' : `HTTP ${resp.status}`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        latencyMs: Date.now() - t0,
+        latestTag: '',
+        error: err.message || 'Fetch error',
+      };
+    }
+  })();
+
+  const [sshPing, githubCheck] = await Promise.all([sshPingPromise, githubPromise]);
+
+  const activeSessions = [];
+  for (const [id, s] of ssh.sessions.entries()) {
+    activeSessions.push({
+      sessionId: id,
+      connected: Boolean(s.connected),
+      connecting: Boolean(s.connecting),
+      target: s.config.host ? `${s.config.username || '?'}@${s.config.host}:${s.config.port || 22}` : '—',
+      lastError: s.lastError || '',
+    });
+  }
+
+  const proxyVars = {};
+  for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']) {
+    const val = process.env[k] || process.env[k.toLowerCase()];
+    if (val) proxyVars[k] = maskProxyUrl(val);
+  }
+
+  res.json({
+    ok: true,
+    diagnostics: {
+      generatedAt: new Date().toISOString(),
+      app: {
+        version: APP_PKG.version,
+        runtimeMode: process.env.TERMINATOR_APP_DIR ? 'native-webview2' : 'node-server',
+        appDir: process.env.TERMINATOR_APP_DIR || __dirname,
+        dataDir: DATA_DIR,
+        port: addr && typeof addr === 'object' ? addr.port : DEFAULT_PORT,
+        nodeVersion: process.version,
+        uptimeSec: Math.round(process.uptime()),
+        rssMb: Math.round(mem.rss / (1024 * 1024)),
+        heapUsedMb: Math.round(mem.heapUsed / (1024 * 1024)),
+      },
+      system: {
+        platform: os.platform(),
+        release: os.release(),
+        arch: os.arch(),
+        cpus: (os.cpus() || []).length,
+        totalRamGb: Number((os.totalmem() / (1024 ** 3)).toFixed(1)),
+        freeRamGb: Number((os.freemem() / (1024 ** 3)).toFixed(1)),
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || '',
+        availableKeys: ssh.getAvailableKeys().map((p) => path.basename(p)),
+      },
+      network: {
+        github: githubCheck,
+        proxies: proxyVars,
+      },
+      ssh: {
+        currentSessionId: sessionId,
+        connected: Boolean(session.connected),
+        target: session.config.host ? `${session.config.username || '?'}@${session.config.host}:${session.config.port || 22}` : '—',
+        lastError: session.lastError || '',
+        ping: sshPing,
+        staticInfo: session.staticInfo || null,
+        sessions: activeSessions,
+      },
+      ai: {
+        baseUrl: normalizeAiBaseUrl(settings.aiBaseUrl),
+        model: settings.aiModel || 'auto',
+        hasApiKey: Boolean(String(settings.aiApiKey || '').trim()),
+        autoExec: settings.aiAutoExec !== false,
+      },
+      counts: {
+        savedServers: Array.isArray(serversData.items) ? serversData.items.length : 0,
+        savedPasswords: Array.isArray(passwordsData) ? passwordsData.length : 0,
+      },
+      logs: diagLogs.slice(-50),
+    },
+  });
 });
 
 app.post('/api/setup-ssh-key', async (req, res) => {
@@ -1226,6 +1396,7 @@ app.post('/api/ai/chat', async (req, res) => {
       steps: executedSteps,
     });
   } catch (err) {
+    recordDiagLog('error', 'ai', err.message || 'Ошибка AI-агента');
     if (isStreaming && res.headersSent) {
       emit({ type: 'error', error: err.message || 'Ошибка AI-агента' });
       return res.end();
@@ -1440,6 +1611,7 @@ function startServer(port = DEFAULT_PORT) {
     });
     server.listen(port, '127.0.0.1', () => {
       const actualPort = server.address().port;
+      recordDiagLog('info', 'server', `Listening on 127.0.0.1:${actualPort} (v${APP_PKG.version})`);
       console.log(`Terminator Dashboard running at http://127.0.0.1:${actualPort}`);
       resolve(actualPort);
     });

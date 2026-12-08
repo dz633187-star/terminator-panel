@@ -116,7 +116,7 @@
             <div class="meta-row"><span>ОС</span><span class="mono" id="railOs">—</span></div>
             <div class="meta-row"><span>Ядро</span><span class="mono" id="railKernel">—</span></div>
             <div class="meta-row"><span>Load</span><span class="mono" id="railLoad">—</span></div>
-            <div class="meta-row"><span>Версия</span><span class="mono" id="railVersion">v1.1.0</span></div>
+            <div class="meta-row"><span>Версия</span><span class="mono" id="railVersion">v1.4.3</span></div>
           </div>
         </div>
       </aside>
@@ -519,7 +519,7 @@
 
             <div class="panel settings-card">
               <h2>О программе и обновления</h2>
-              <div class="meta-row"><span>Текущая версия</span><span class="mono" id="setVersionLabel">v1.2.4</span></div>
+              <div class="meta-row"><span>Текущая версия</span><span class="mono" id="setVersionLabel">v1.4.3</span></div>
               <div class="meta-row"><span>Репозиторий</span><a class="site-url mono" href="https://github.com/dz633187-star/terminator-panel" target="_blank" rel="noopener">GitHub</a></div>
               <div class="key-hint mono" id="setUpdateStatus">Нажмите «Проверить обновления»</div>
               <div class="hidden" id="updateProgressWrap" style="display:flex;flex-direction:column;gap:6px">
@@ -573,6 +573,41 @@
                 <input type="checkbox" id="setAiAutoExec" checked />
                 <span>Выполнять команды на сервере автоматически (без подтверждения)</span>
               </label>
+            </div>
+
+            <div class="panel settings-card settings-card-wide">
+              <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
+                <div>
+                  <h2 style="margin-bottom:4px">Диагностика для техподдержки</h2>
+                  <p class="subtitle" style="margin:0">Сбор системной информации, проверка GitHub API, пинг SSH-сервера и журнал ошибок (без паролей и ключей)</p>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <button type="button" class="btn btn-primary btn-sm" id="btnRunDiagnostics">Собрать диагностику</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnCopyDiagnostics" disabled>Скопировать отчёт</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="btnDownloadDiagnostics" disabled>Скачать .txt</button>
+                </div>
+              </div>
+
+              <div class="diag-summary-grid">
+                <div class="diag-chip">
+                  <span class="diag-chip-label">Среда / версия</span>
+                  <span class="diag-chip-val mono" id="diagChipEnv">—</span>
+                </div>
+                <div class="diag-chip">
+                  <span class="diag-chip-label">GitHub API</span>
+                  <span class="diag-chip-val mono" id="diagChipGithub">—</span>
+                </div>
+                <div class="diag-chip">
+                  <span class="diag-chip-label">SSH-пинг</span>
+                  <span class="diag-chip-val mono" id="diagChipSsh">—</span>
+                </div>
+                <div class="diag-chip">
+                  <span class="diag-chip-label">Ошибки / Терминал</span>
+                  <span class="diag-chip-val mono" id="diagChipErrors">—</span>
+                </div>
+              </div>
+
+              <pre class="diag-report mono" id="diagReportPreview">Нажмите «Собрать диагностику», чтобы сформировать отчёт для техподдержки.</pre>
             </div>
           </div>
         </section>
@@ -713,6 +748,35 @@
           <button type="submit" class="btn btn-primary" id="btnDoConnect">Подключиться</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- App Update Modal -->
+  <div class="modal-backdrop hidden" id="updateModal">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>Обновление Terminator Panel</h3>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseUpdateModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="update-modal-meta">
+          <span class="mono" id="updateModalVersions">v1.4.2 → v1.4.3</span>
+          <a class="site-url mono" id="updateModalReleaseLink" href="https://github.com/dz633187-star/terminator-panel/releases" target="_blank" rel="noopener">GitHub Release</a>
+        </div>
+        <div class="field">
+          <span>Что нового:</span>
+          <pre class="update-changelog" id="updateModalChangelog">Загрузка описания...</pre>
+        </div>
+        <div class="hidden" id="updateModalProgressWrap" style="display:flex;flex-direction:column;gap:6px">
+          <div class="meter-track"><div class="meter-fill" id="updateModalProgressBar" style="width:0%"></div></div>
+          <div class="metric-sub mono" id="updateModalProgressText">0%</div>
+        </div>
+        <div class="key-hint">После скачивания панель автоматически обновится и перезапустится. Все настройки, серверы и пароли сохранятся.</div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" id="btnCancelUpdateModal">Позже</button>
+          <button type="button" class="btn btn-primary" id="btnConfirmUpdateModal">Обновить и перезапустить</button>
+        </div>
+      </div>
     </div>
   </div>
 

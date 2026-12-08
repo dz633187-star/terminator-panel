@@ -44,7 +44,30 @@ const state = {
   termTabs: [],
   activeTermId: null,
   termCounter: 0,
+  updateInfo: null,
+  clientErrors: [],
+  lastDiagReportText: '',
 };
+
+function recordClientError(source, message) {
+  state.clientErrors.push({
+    ts: new Date().toISOString(),
+    source,
+    message: String(message || 'Unknown error').slice(0, 400),
+  });
+  if (state.clientErrors.length > 30) {
+    state.clientErrors.splice(0, state.clientErrors.length - 30);
+  }
+}
+
+window.addEventListener('error', (ev) => {
+  recordClientError('window.error', ev?.message || ev?.error?.message || 'Script error');
+});
+
+window.addEventListener('unhandledrejection', (ev) => {
+  const msg = ev?.reason?.message || String(ev?.reason || 'Unhandled promise rejection');
+  recordClientError('unhandledrejection', msg);
+});
 
 const DEMO_DATA = {
   telemetry: {
@@ -1151,17 +1174,25 @@ function createTerminalTab(title, initialCmd = '') {
   term.loadAddon(fitAddon);
   term.open(pane);
 
+  let renderer = 'dom';
+  let webglAddon = null;
   if (window.WebglAddon && window.WebglAddon.WebglAddon) {
     try {
-      const webglAddon = new window.WebglAddon.WebglAddon();
-      webglAddon.onContextLoss(() => {
-        try { webglAddon.dispose(); } catch (_) {}
-      });
+      webglAddon = new window.WebglAddon.WebglAddon();
+      renderer = 'webgl';
       term.loadAddon(webglAddon);
-    } catch (_) {}
+    } catch (_) {
+      renderer = 'dom';
+    }
   }
 
-  const tabObj = { id, deviceTabId: state.activeDeviceTabId, label, term, fitAddon, ws: null, pane, closing: false, exitShown: false };
+  const tabObj = { id, deviceTabId: state.activeDeviceTabId, label, term, fitAddon, ws: null, pane, closing: false, exitShown: false, renderer };
+  if (webglAddon) {
+    webglAddon.onContextLoss(() => {
+      tabObj.renderer = 'dom';
+      try { webglAddon.dispose(); } catch (_) {}
+    });
+  }
   state.termTabs.push(tabObj);
   activateTerminalTab(id);
 
@@ -1991,6 +2022,15 @@ async function checkAppUpdate(manual = false) {
       $('#setVersionLabel').textContent = `v${res.currentVersion}`;
     }
     if (res.hasUpdate && res.downloadUrl) {
+      state.updateInfo = {
+        currentVersion: res.currentVersion || '',
+        latestVersion: res.latestVersion || '',
+        downloadUrl: res.downloadUrl,
+        releaseUrl: res.releaseUrl || 'https://github.com/dz633187-star/terminator-panel/releases',
+        changelog: res.changelog || '',
+        publishedAt: res.publishedAt || '',
+      };
+
       const btn = $('#btnUpdateApp');
       btn.textContent = `Обновить до v${res.latestVersion}`;
       btn.dataset.url = res.downloadUrl;
@@ -2002,7 +2042,8 @@ async function checkAppUpdate(manual = false) {
       btn2.classList.remove('hidden');
       statusEl.textContent = `Доступна новая версия: v${res.latestVersion}`;
     } else {
-      statusEl.textContent = `Установлена актуальная версия (v${res.currentVersion || '1.2.0'})`;
+      state.updateInfo = null;
+      statusEl.textContent = `Установлена актуальная версия (v${res.currentVersion || '1.4.3'})`;
       if (manual) toast('У вас последняя версия');
     }
   } catch (err) {
@@ -2010,16 +2051,40 @@ async function checkAppUpdate(manual = false) {
   }
 }
 
+function openUpdateModal() {
+  const info = state.updateInfo;
+  if (!info || !info.downloadUrl) return;
+  $('#updateModalVersions').textContent = `v${info.currentVersion || '?'} → v${info.latestVersion || '?'}`;
+  $('#updateModalReleaseLink').href = info.releaseUrl || 'https://github.com/dz633187-star/terminator-panel/releases';
+  $('#updateModalChangelog').textContent = (info.changelog || '').trim() || 'Описание изменений не указано.';
+  $('#updateModalProgressWrap').classList.add('hidden');
+  $('#updateModalProgressBar').style.width = '0%';
+  $('#updateModalProgressText').textContent = '0%';
+  $('#btnConfirmUpdateModal').disabled = false;
+  $('#btnConfirmUpdateModal').textContent = 'Обновить и перезапустить';
+  $('#btnCancelUpdateModal').disabled = false;
+  $('#updateModal').classList.remove('hidden');
+}
+
+function closeUpdateModal() {
+  $('#updateModal').classList.add('hidden');
+}
+
 async function runUpdateInstall() {
   const topBtn = $('#btnUpdateApp');
   const setBtn = $('#btnInstallUpdateNow');
-  const url = topBtn.dataset.url || setBtn.dataset.url;
+  const confirmBtn = $('#btnConfirmUpdateModal');
+  const cancelBtn = $('#btnCancelUpdateModal');
+  const url = state.updateInfo?.downloadUrl || topBtn.dataset.url || setBtn.dataset.url;
   if (!url) return;
-  if (!confirm(`Скачать и запустить установщик обновления (${topBtn.textContent})?`)) return;
 
   topBtn.disabled = true;
   setBtn.disabled = true;
+  confirmBtn.disabled = true;
+  cancelBtn.disabled = true;
+  confirmBtn.textContent = 'Скачивание...';
   $('#updateProgressWrap').classList.remove('hidden');
+  $('#updateModalProgressWrap').classList.remove('hidden');
 
   try {
     await api('/api/app/update-install', {
@@ -2034,21 +2099,30 @@ async function runUpdateInstall() {
           const txt = `${p.percent}% (${p.downloadedMb} / ${p.totalMb || '?'} МБ)`;
           topBtn.textContent = `Скачивание ${p.percent}%`;
           setBtn.textContent = `Скачивание ${p.percent}%`;
+          confirmBtn.textContent = `Скачивание ${p.percent}%`;
           $('#updateProgressBar').style.width = `${p.percent}%`;
           $('#updateProgressText').textContent = `Скачивание обновления: ${txt}`;
+          $('#updateModalProgressBar').style.width = `${p.percent}%`;
+          $('#updateModalProgressText').textContent = `Скачивание: ${txt}`;
           $('#setUpdateStatus').textContent = `Скачивание: ${txt}`;
         } else if (p.status === 'launching') {
           clearInterval(timer);
           $('#updateProgressBar').style.width = '100%';
-          $('#updateProgressText').textContent = '100% — запуск установщика...';
-          topBtn.textContent = 'Запуск...';
-          setBtn.textContent = 'Запуск...';
-          toast('Запуск установщика...');
+          $('#updateProgressText').textContent = '100% — запуск автообновления...';
+          $('#updateModalProgressBar').style.width = '100%';
+          $('#updateModalProgressText').textContent = 'Запуск автообновления и перезапуск панели...';
+          topBtn.textContent = 'Обновление...';
+          setBtn.textContent = 'Обновление...';
+          confirmBtn.textContent = 'Перезапуск...';
+          toast('Запуск автообновления и перезапуск панели...');
         } else if (p.status === 'error') {
           clearInterval(timer);
           toast(`Ошибка обновления: ${p.error}`, 'err');
           topBtn.disabled = false;
           setBtn.disabled = false;
+          confirmBtn.disabled = false;
+          cancelBtn.disabled = false;
+          confirmBtn.textContent = 'Обновить и перезапустить';
         }
       } catch (_) {}
     }, 300);
@@ -2056,12 +2130,171 @@ async function runUpdateInstall() {
     toast(`Ошибка обновления: ${err.message}`, 'err');
     topBtn.disabled = false;
     setBtn.disabled = false;
+    confirmBtn.disabled = false;
+    cancelBtn.disabled = false;
+    confirmBtn.textContent = 'Обновить и перезапустить';
   }
 }
 
-$('#btnUpdateApp').addEventListener('click', runUpdateInstall);
-$('#btnInstallUpdateNow').addEventListener('click', runUpdateInstall);
+$('#btnUpdateApp').addEventListener('click', openUpdateModal);
+$('#btnInstallUpdateNow').addEventListener('click', openUpdateModal);
+$('#btnCloseUpdateModal').addEventListener('click', closeUpdateModal);
+$('#btnCancelUpdateModal').addEventListener('click', closeUpdateModal);
+$('#btnConfirmUpdateModal').addEventListener('click', runUpdateInstall);
 $('#btnCheckUpdatesNow').addEventListener('click', () => checkAppUpdate(true));
+
+// --- Diagnostics (Tech Support) ---
+function setDiagChip(id, text, level = '') {
+  const el = $(id);
+  if (!el) return;
+  el.textContent = text;
+  el.className = `diag-chip-val mono${level ? ' ' + level : ''}`;
+}
+
+function formatDiagnosticsText(d) {
+  const lines = [];
+  const webglCount = state.termTabs.filter((t) => t.renderer === 'webgl').length;
+  const domCount = state.termTabs.filter((t) => t.renderer !== 'webgl').length;
+  const gh = d.network?.github || {};
+  const ping = d.ssh?.ping || {};
+  const proxies = Object.entries(d.network?.proxies || {});
+
+  lines.push(`=== TERMINATOR PANEL DIAGNOSTICS ===`);
+  lines.push(`Сформирован: ${d.generatedAt}`);
+  lines.push('');
+  lines.push('[Приложение]');
+  lines.push(`Версия: v${d.app?.version || '?'}`);
+  lines.push(`Режим: ${d.app?.runtimeMode || '?'}`);
+  lines.push(`Папка приложения: ${d.app?.appDir || '?'}`);
+  lines.push(`Папка данных: ${d.app?.dataDir || '?'}`);
+  lines.push(`Локальный порт: ${d.app?.port || '?'}`);
+  lines.push(`Node.js: ${d.app?.nodeVersion || '?'} | Аптайм: ${d.app?.uptimeSec ?? 0} сек | RAM: ${d.app?.rssMb ?? 0} MB (heap ${d.app?.heapUsedMb ?? 0} MB)`);
+  lines.push('');
+  lines.push('[Система Windows]');
+  lines.push(`ОС: ${d.system?.platform || '?'} ${d.system?.release || ''} (${d.system?.arch || '?'})`);
+  lines.push(`CPU: ${d.system?.cpus ?? '?'} ядер | RAM: свободно ${d.system?.freeRamGb ?? '?'} / ${d.system?.totalRamGb ?? '?'} GB`);
+  lines.push(`Часовой пояс: ${d.system?.timezone || '?'}`);
+  lines.push(`SSH-ключи (~/.ssh): ${(d.system?.availableKeys || []).join(', ') || 'не найдены'}`);
+  lines.push('');
+  lines.push('[Сеть и GitHub API]');
+  lines.push(`GitHub API: ${gh.ok ? `OK (${gh.status}, ${gh.latencyMs}ms, latest=${gh.latestTag || '—'})` : `FAIL (${gh.error || gh.status || 'err'}, ${gh.latencyMs ?? 0}ms)`}`);
+  lines.push(`Прокси-переменные: ${proxies.length ? proxies.map(([k, v]) => `${k}=${v}`).join(', ') : 'нет'}`);
+  lines.push('');
+  lines.push('[SSH и сессии]');
+  lines.push(`Активная вкладка: ${d.ssh?.currentSessionId || 'default'} | Подключён: ${d.ssh?.connected ? 'да' : 'нет'} | Цель: ${d.ssh?.target || '—'}`);
+  if (ping.skipped) {
+    lines.push('SSH-пинг: пропущен (нет активного подключения)');
+  } else {
+    lines.push(`SSH-пинг: ${ping.ok ? `OK (${ping.latencyMs}ms)` : `FAIL (${ping.error || 'err'}, ${ping.latencyMs ?? 0}ms)`}`);
+  }
+  if (d.ssh?.lastError) lines.push(`Последняя ошибка SSH: ${d.ssh.lastError}`);
+  if (d.ssh?.staticInfo) {
+    const si = d.ssh.staticInfo;
+    lines.push(`Удалённый хост: ${si.hostname} | ${si.os} (${si.kernel}) | Docker: ${si.dockerAvailable ? si.dockerVersion : 'нет'}`);
+  }
+  lines.push(`Всего вкладок устройств: ${state.deviceTabs.length} | Сохранённых серверов: ${d.counts?.savedServers ?? 0} | Паролей: ${d.counts?.savedPasswords ?? 0}`);
+  for (const s of d.ssh?.sessions || []) {
+    lines.push(`  - session ${s.sessionId}: ${s.connected ? 'connected' : 'disconnected'} (${s.target})${s.lastError ? ' err=' + s.lastError : ''}`);
+  }
+  lines.push('');
+  lines.push('[Интерфейс и терминал]');
+  lines.push(`Тема: ${state.theme} | Опрос телеметрии: ${state.pollIntervalMs}ms | Live: ${state.livePolling ? 'ВКЛ' : 'ПАУЗА'} | Демо: ${state.demoMode ? 'да' : 'нет'}`);
+  lines.push(`Вкладок терминала: ${state.termTabs.length} (WebGL: ${webglCount}, DOM: ${domCount})`);
+  lines.push(`WebView2/Browser UA: ${navigator.userAgent}`);
+  lines.push('');
+  lines.push('[AI Агент]');
+  lines.push(`Base URL: ${d.ai?.baseUrl || '?'} | Модель: ${d.ai?.model || 'auto'} | Ключ задан: ${d.ai?.hasApiKey ? 'да' : 'нет'} | Автовыполнение: ${d.ai?.autoExec ? 'да' : 'нет'}`);
+  lines.push('');
+  lines.push(`[Последние события сервера (${(d.logs || []).length})]`);
+  if ((d.logs || []).length === 0) {
+    lines.push('  (пусто)');
+  } else {
+    for (const entry of d.logs) {
+      lines.push(`  [${entry.ts}] [${entry.level.toUpperCase()}] [${entry.source}] ${entry.message}`);
+    }
+  }
+  lines.push('');
+  lines.push(`[Ошибки интерфейса (${state.clientErrors.length})]`);
+  if (state.clientErrors.length === 0) {
+    lines.push('  (ошибок не зафиксировано)');
+  } else {
+    for (const err of state.clientErrors) {
+      lines.push(`  [${err.ts}] [${err.source}] ${err.message}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+async function runDiagnostics() {
+  const btn = $('#btnRunDiagnostics');
+  const copyBtn = $('#btnCopyDiagnostics');
+  const dlBtn = $('#btnDownloadDiagnostics');
+  btn.disabled = true;
+  btn.textContent = 'Сбор данных...';
+  setDiagChip('#diagChipGithub', 'Проверка...', 'warn');
+  setDiagChip('#diagChipSsh', state.connected ? 'Пинг...' : 'Не подключено', state.connected ? 'warn' : '');
+
+  try {
+    const res = await api('/api/diagnostics');
+    const d = res.diagnostics;
+    const gh = d.network?.github || {};
+    const ping = d.ssh?.ping || {};
+    const serverErrors = (d.logs || []).filter((l) => l.level === 'error').length;
+    const totalErrors = serverErrors + state.clientErrors.length;
+    const webglCount = state.termTabs.filter((t) => t.renderer === 'webgl').length;
+
+    setDiagChip('#diagChipEnv', `v${d.app?.version || '?'} (${d.app?.runtimeMode === 'native-webview2' ? 'WebView2' : 'Node'})`, 'ok');
+    setDiagChip(
+      '#diagChipGithub',
+      gh.ok ? `OK (${gh.latencyMs}ms)` : `Ошибка (${gh.error || gh.status || '?'})`,
+      gh.ok ? 'ok' : 'bad'
+    );
+    if (ping.skipped) {
+      setDiagChip('#diagChipSsh', 'Не подключено', 'warn');
+    } else {
+      setDiagChip('#diagChipSsh', ping.ok ? `OK (${ping.latencyMs}ms)` : `Ошибка (${ping.error || '?'})`, ping.ok ? 'ok' : 'bad');
+    }
+    setDiagChip(
+      '#diagChipErrors',
+      `Ошибок: ${totalErrors} | Term: ${state.termTabs.length} (${webglCount} GL)`,
+      totalErrors > 0 ? 'warn' : 'ok'
+    );
+
+    const text = formatDiagnosticsText(d);
+    state.lastDiagReportText = text;
+    $('#diagReportPreview').textContent = text;
+    copyBtn.disabled = false;
+    dlBtn.disabled = false;
+  } catch (err) {
+    setDiagChip('#diagChipEnv', 'Ошибка сбора', 'bad');
+    $('#diagReportPreview').textContent = `Не удалось собрать диагностику: ${err.message}`;
+    toast(`Ошибка диагностики: ${err.message}`, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Собрать диагностику';
+  }
+}
+
+$('#btnRunDiagnostics').addEventListener('click', runDiagnostics);
+$('#btnCopyDiagnostics').addEventListener('click', () => {
+  if (!state.lastDiagReportText) return;
+  copyText(state.lastDiagReportText);
+});
+$('#btnDownloadDiagnostics').addEventListener('click', () => {
+  if (!state.lastDiagReportText) return;
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const fname = `terminator-diagnostics-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}.txt`;
+  const blob = new Blob([state.lastDiagReportText], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fname;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+});
 
 // --- AI Agent ---
 $('#setAiBaseUrl').addEventListener('change', (e) => {

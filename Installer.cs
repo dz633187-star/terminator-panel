@@ -5,6 +5,8 @@ using System.IO;
 using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -13,11 +15,343 @@ namespace TerminatorSetup
     static class Program
     {
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new SetupForm());
+
+            bool isUpdate = false;
+            string argDir = null;
+
+            for (int i = 0; i < args.Length; i++)
+            {
+                string a = args[i] ?? "";
+                if (string.Equals(a, "--update", StringComparison.OrdinalIgnoreCase))
+                {
+                    isUpdate = true;
+                }
+                else if (string.Equals(a, "--dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    argDir = args[++i];
+                }
+                else if (a.StartsWith("--dir=", StringComparison.OrdinalIgnoreCase))
+                {
+                    argDir = a.Substring("--dir=".Length);
+                }
+            }
+
+            string targetDir = InstallCore.ResolveTargetDir(argDir);
+            if (isUpdate)
+            {
+                Application.Run(new UpdateProgressForm(targetDir));
+            }
+            else
+            {
+                Application.Run(new SetupForm(targetDir));
+            }
+        }
+    }
+
+    internal static class InstallCore
+    {
+        public const string AppVersion = "1.4.3";
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        public static void EnableDarkTitleBar(IntPtr handle)
+        {
+            try
+            {
+                int useDark = 1;
+                if (DwmSetWindowAttribute(handle, 20, ref useDark, sizeof(int)) != 0)
+                {
+                    DwmSetWindowAttribute(handle, 19, ref useDark, sizeof(int));
+                }
+            }
+            catch { }
+        }
+
+        public static string ResolveTargetDir(string explicitDir)
+        {
+            if (!string.IsNullOrWhiteSpace(explicitDir))
+            {
+                return explicitDir.Trim().Trim('"');
+            }
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\TerminatorPanel"))
+                {
+                    if (key != null)
+                    {
+                        object val = key.GetValue("InstallLocation");
+                        if (val != null && !string.IsNullOrWhiteSpace(val.ToString()))
+                        {
+                            return val.ToString().Trim();
+                        }
+                    }
+                }
+            }
+            catch { }
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TerminatorPanel");
+        }
+
+        public static void StopRunningProcesses(string dest)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                bool anyKilled = false;
+                foreach (var p in Process.GetProcessesByName("Terminator Panel"))
+                {
+                    try
+                    {
+                        if (!p.HasExited)
+                        {
+                            p.Kill();
+                            p.WaitForExit(2500);
+                            anyKilled = true;
+                        }
+                    }
+                    catch { }
+                }
+                foreach (var p in Process.GetProcessesByName("node"))
+                {
+                    try
+                    {
+                        string exe = p.MainModule != null ? p.MainModule.FileName : "";
+                        if (!string.IsNullOrEmpty(exe) && exe.StartsWith(dest, StringComparison.OrdinalIgnoreCase))
+                        {
+                            p.Kill();
+                            p.WaitForExit(2500);
+                            anyKilled = true;
+                        }
+                    }
+                    catch { }
+                }
+                if (!anyKilled) break;
+                Thread.Sleep(250);
+            }
+        }
+
+        public static void ExtractAppPayload(string dest, Action<int> onProgress)
+        {
+            Directory.CreateDirectory(dest);
+            string tempZip = Path.Combine(Path.GetTempPath(), "TerminatorPanel_" + Guid.NewGuid().ToString("N") + ".zip");
+            try
+            {
+                using (Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("TerminatorPanel.zip"))
+                using (FileStream fs = new FileStream(tempZip, FileMode.Create, FileAccess.Write))
+                {
+                    resStream.CopyTo(fs);
+                }
+
+                using (ZipArchive archive = ZipFile.OpenRead(tempZip))
+                {
+                    int totalEntries = archive.Entries.Count;
+                    int doneEntries = 0;
+                    foreach (ZipArchiveEntry entry in archive.Entries)
+                    {
+                        string fullPath = Path.GetFullPath(Path.Combine(dest, entry.FullName));
+                        if (string.IsNullOrEmpty(entry.Name))
+                        {
+                            Directory.CreateDirectory(fullPath);
+                        }
+                        else
+                        {
+                            Directory.CreateDirectory(Path.GetDirectoryName(fullPath));
+                            try
+                            {
+                                entry.ExtractToFile(fullPath, true);
+                            }
+                            catch (Exception ex)
+                            {
+                                if (ex is IOException || ex is UnauthorizedAccessException)
+                                {
+                                    Thread.Sleep(300);
+                                    entry.ExtractToFile(fullPath, true);
+                                }
+                                else
+                                {
+                                    throw;
+                                }
+                            }
+                        }
+                        doneEntries++;
+                        if (onProgress != null && totalEntries > 0 && (doneEntries % 20 == 0 || doneEntries == totalEntries))
+                        {
+                            int pct = Math.Min(90, (doneEntries * 90) / totalEntries);
+                            onProgress(pct);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(tempZip)) File.Delete(tempZip);
+                }
+                catch { }
+            }
+        }
+
+        public static void CreateShortcut(string shortcutPath, string targetDir)
+        {
+            Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+            dynamic shell = Activator.CreateInstance(shellType);
+            dynamic lnk = shell.CreateShortcut(shortcutPath);
+            string exePath = Path.Combine(targetDir, "Terminator Panel.exe");
+            lnk.TargetPath = exePath;
+            lnk.WorkingDirectory = targetDir;
+            lnk.IconLocation = exePath + ",0";
+            lnk.Description = "Terminator Server Control Panel";
+            lnk.Save();
+            Marshal.FinalReleaseComObject(lnk);
+            Marshal.FinalReleaseComObject(shell);
+        }
+
+        public static string WriteRegistryAndStartMenu(string dest, string version)
+        {
+            string startMenuDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Start Menu\Programs");
+            string startShortcut = Path.Combine(startMenuDir, "Terminator Panel.lnk");
+            CreateShortcut(startShortcut, dest);
+
+            try
+            {
+                using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\TerminatorPanel"))
+                {
+                    key.SetValue("DisplayName", "Terminator Panel");
+                    key.SetValue("DisplayVersion", version);
+                    key.SetValue("Publisher", "dz633187-star");
+                    key.SetValue("InstallLocation", dest);
+                    key.SetValue("DisplayIcon", Path.Combine(dest, "Terminator Panel.exe"));
+                    key.SetValue("UninstallString", "\"" + Path.Combine(dest, "Uninstall.exe") + "\"");
+                    key.SetValue("NoModify", 1, RegistryValueKind.DWord);
+                    key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+                }
+            }
+            catch { }
+
+            return startMenuDir;
+        }
+    }
+
+    public class UpdateProgressForm : Form
+    {
+        private readonly string targetDir;
+        private readonly Label lblStatus;
+        private readonly ProgressBar pb;
+
+        public UpdateProgressForm(string targetDir)
+        {
+            this.targetDir = targetDir;
+
+            Color bg = Color.FromArgb(18, 19, 22);
+            Color fg = Color.FromArgb(236, 238, 242);
+            Color muted = Color.FromArgb(139, 146, 160);
+
+            Text = "Обновление Terminator Panel";
+            Size = new Size(440, 155);
+            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            ControlBox = false;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            TopMost = true;
+            BackColor = bg;
+            ForeColor = fg;
+            Font = new Font("Segoe UI", 9.5f);
+
+            InstallCore.EnableDarkTitleBar(Handle);
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+
+            var title = new Label
+            {
+                Text = "Обновление до v" + InstallCore.AppVersion,
+                Font = new Font("Segoe UI", 11.5f, FontStyle.Bold),
+                Location = new Point(20, 16),
+                AutoSize = true
+            };
+            Controls.Add(title);
+
+            lblStatus = new Label
+            {
+                Text = "Подготовка к обновлению...",
+                ForeColor = muted,
+                Location = new Point(20, 48),
+                Size = new Size(385, 22)
+            };
+            Controls.Add(lblStatus);
+
+            pb = new ProgressBar
+            {
+                Location = new Point(20, 78),
+                Size = new Size(385, 12),
+                Minimum = 0,
+                Maximum = 100,
+                Value = 5,
+                Style = ProgressBarStyle.Continuous
+            };
+            Controls.Add(pb);
+
+            Shown += OnFormShown;
+        }
+
+        private void SetProgress(string text, int percent)
+        {
+            if (IsDisposed) return;
+            try
+            {
+                BeginInvoke(new Action(delegate
+                {
+                    if (IsDisposed) return;
+                    lblStatus.Text = text;
+                    pb.Value = Math.Max(0, Math.Min(100, percent));
+                }));
+            }
+            catch { }
+        }
+
+        private void OnFormShown(object sender, EventArgs e)
+        {
+            Activate();
+            BringToFront();
+
+            Task.Run(delegate
+            {
+                try
+                {
+                    SetProgress("Закрытие Terminator Panel...", 10);
+                    InstallCore.StopRunningProcesses(targetDir);
+
+                    SetProgress("Распаковка новой версии...", 20);
+                    InstallCore.ExtractAppPayload(targetDir, delegate(int pct)
+                    {
+                        int mapped = 20 + (pct * 70) / 90;
+                        SetProgress("Распаковка новой версии... (" + mapped + "%)", mapped);
+                    });
+
+                    SetProgress("Обновление ярлыков и реестра...", 95);
+                    InstallCore.WriteRegistryAndStartMenu(targetDir, InstallCore.AppVersion);
+
+                    SetProgress("Запуск Terminator Panel...", 100);
+                    string exePath = Path.Combine(targetDir, "Terminator Panel.exe");
+                    if (File.Exists(exePath))
+                    {
+                        Process.Start(exePath);
+                    }
+
+                    BeginInvoke(new Action(Close));
+                }
+                catch (Exception ex)
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        MessageBox.Show("Ошибка обновления: " + ex.Message, "Terminator Panel", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        Close();
+                    }));
+                }
+            });
         }
     }
 
@@ -34,7 +368,7 @@ namespace TerminatorSetup
         private ProgressBar pbInstall;
         private Button btnInstall;
 
-        public SetupForm()
+        public SetupForm(string defaultDir)
         {
             Color bg = Color.FromArgb(18, 19, 22);
             Color panel = Color.FromArgb(25, 27, 32);
@@ -51,6 +385,7 @@ namespace TerminatorSetup
             ForeColor = fg;
             Font = new Font("Segoe UI", 9.5f);
 
+            InstallCore.EnableDarkTitleBar(Handle);
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
             var title = new Label
@@ -75,7 +410,7 @@ namespace TerminatorSetup
 
             txtDir = new TextBox
             {
-                Text = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TerminatorPanel"),
+                Text = defaultDir,
                 Location = new Point(22, 104),
                 Size = new Size(375, 25),
                 BackColor = panel,
@@ -165,27 +500,20 @@ namespace TerminatorSetup
             };
             btnInstall.Click += OnInstallClick;
             Controls.Add(btnInstall);
+
+            Shown += (s, e) =>
+            {
+                TopMost = true;
+                Activate();
+                BringToFront();
+                TopMost = false;
+            };
         }
 
         private void SetStatus(string text)
         {
             lblStatus.Text = text;
             Application.DoEvents();
-        }
-
-        private static void CreateShortcut(string shortcutPath, string targetDir)
-        {
-            Type shellType = Type.GetTypeFromProgID("WScript.Shell");
-            dynamic shell = Activator.CreateInstance(shellType);
-            dynamic lnk = shell.CreateShortcut(shortcutPath);
-            string exePath = Path.Combine(targetDir, "Terminator Panel.exe");
-            lnk.TargetPath = exePath;
-            lnk.WorkingDirectory = targetDir;
-            lnk.IconLocation = exePath + ",0";
-            lnk.Description = "Terminator Server Control Panel";
-            lnk.Save();
-            Marshal.FinalReleaseComObject(lnk);
-            Marshal.FinalReleaseComObject(shell);
         }
 
         private void OnInstallClick(object sender, EventArgs e)
@@ -195,60 +523,16 @@ namespace TerminatorSetup
             try
             {
                 SetStatus("Остановка запущенных процессов...");
-                foreach (var p in Process.GetProcessesByName("Terminator Panel"))
-                {
-                    try { p.Kill(); p.WaitForExit(2000); } catch { }
-                }
-                foreach (var p in Process.GetProcessesByName("node"))
-                {
-                    try
-                    {
-                        string exe = p.MainModule != null ? p.MainModule.FileName : "";
-                        if (exe.StartsWith(dest, StringComparison.OrdinalIgnoreCase))
-                        {
-                            p.Kill();
-                            p.WaitForExit(2000);
-                        }
-                    }
-                    catch { }
-                }
+                InstallCore.StopRunningProcesses(dest);
 
                 SetStatus("Распаковка файлов в " + dest + "...");
                 Directory.CreateDirectory(dest);
-
-                string tempZip = Path.Combine(Path.GetTempPath(), "TerminatorPanel_" + Guid.NewGuid().ToString("N") + ".zip");
-                using (Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("TerminatorPanel.zip"))
-                using (FileStream fs = new FileStream(tempZip, FileMode.Create, FileAccess.Write))
+                InstallCore.ExtractAppPayload(dest, delegate(int pct)
                 {
-                    resStream.CopyTo(fs);
-                }
-
-                using (ZipArchive archive = ZipFile.OpenRead(tempZip))
-                {
-                    int totalEntries = archive.Entries.Count;
-                    int doneEntries = 0;
-                    foreach (ZipArchiveEntry entry in archive.Entries)
-                    {
-                        string fullPath = Path.GetFullPath(Path.Combine(dest, entry.FullName));
-                        if (string.IsNullOrEmpty(entry.Name))
-                        {
-                            Directory.CreateDirectory(fullPath);
-                        }
-                        else
-                        {
-                            Directory.CreateDirectory(Path.GetDirectoryName(fullPath));
-                            entry.ExtractToFile(fullPath, true);
-                        }
-                        doneEntries++;
-                        if (totalEntries > 0 && doneEntries % 25 == 0)
-                        {
-                            pbInstall.Value = Math.Min(90, (doneEntries * 90) / totalEntries);
-                            Application.DoEvents();
-                        }
-                    }
-                }
+                    pbInstall.Value = pct;
+                    Application.DoEvents();
+                });
                 pbInstall.Value = 95;
-                File.Delete(tempZip);
 
                 if (chkImport.Checked && File.Exists(txtImport.Text))
                 {
@@ -257,30 +541,12 @@ namespace TerminatorSetup
                     File.Copy(txtImport.Text, Path.Combine(dataDir, "passwords.json"), true);
                 }
 
-                string startMenuDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Start Menu\Programs");
-                string startShortcut = Path.Combine(startMenuDir, "Terminator Panel.lnk");
-                CreateShortcut(startShortcut, dest);
-
-                try
-                {
-                    using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\TerminatorPanel"))
-                    {
-                        key.SetValue("DisplayName", "Terminator Panel");
-                        key.SetValue("DisplayVersion", "1.4.2");
-                        key.SetValue("Publisher", "dz633187-star");
-                        key.SetValue("InstallLocation", dest);
-                        key.SetValue("DisplayIcon", Path.Combine(dest, "Terminator Panel.exe"));
-                        key.SetValue("UninstallString", "\"" + Path.Combine(dest, "Uninstall.exe") + "\"");
-                        key.SetValue("NoModify", 1, RegistryValueKind.DWord);
-                        key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
-                    }
-                }
-                catch { }
+                string startMenuDir = InstallCore.WriteRegistryAndStartMenu(dest, InstallCore.AppVersion);
 
                 if (chkDesktop.Checked)
                 {
                     string desktopShortcut = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Terminator Panel.lnk");
-                    CreateShortcut(desktopShortcut, dest);
+                    InstallCore.CreateShortcut(desktopShortcut, dest);
                 }
 
                 if (chkTaskbar.Checked)
@@ -289,7 +555,7 @@ namespace TerminatorSetup
                     string taskbarDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
                     if (Directory.Exists(taskbarDir))
                     {
-                        CreateShortcut(Path.Combine(taskbarDir, "Terminator Panel.lnk"), dest);
+                        InstallCore.CreateShortcut(Path.Combine(taskbarDir, "Terminator Panel.lnk"), dest);
                     }
                     try
                     {
@@ -306,6 +572,7 @@ namespace TerminatorSetup
                     catch { }
                 }
 
+                pbInstall.Value = 100;
                 SetStatus("Установка завершена!");
                 MessageBox.Show("Terminator Panel успешно установлен!", "Готово", MessageBoxButtons.OK, MessageBoxIcon.Information);
 

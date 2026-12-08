@@ -124,6 +124,7 @@ namespace TerminatorApp
             };
             psi.EnvironmentVariables["PORT"] = "0";
             psi.EnvironmentVariables["TERMINATOR_DATA_DIR"] = dataDir;
+            psi.EnvironmentVariables["TERMINATOR_APP_DIR"] = appDir;
 
             nodeProc = Process.Start(psi);
             string url = null;
