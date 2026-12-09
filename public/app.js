@@ -2043,7 +2043,7 @@ async function checkAppUpdate(manual = false) {
       statusEl.textContent = `Доступна новая версия: v${res.latestVersion}`;
     } else {
       state.updateInfo = null;
-      statusEl.textContent = `Установлена актуальная версия (v${res.currentVersion || '1.4.3'})`;
+      statusEl.textContent = `Установлена актуальная версия (v${res.currentVersion || '1.4.4'})`;
       if (manual) toast('У вас последняя версия');
     }
   } catch (err) {
@@ -2354,6 +2354,167 @@ $('#setAiModelsSelect').addEventListener('change', (e) => {
   saveAppSettings();
 });
 
+function formatAiInline(escapedText) {
+  const inlineCodes = [];
+  let text = escapedText.replace(/`([^`\n]+)`/g, (_m, code) => {
+    const idx = inlineCodes.length;
+    inlineCodes.push(`<code class="ai-inline-code mono">${code}</code>`);
+    return `\u0000IC${idx}\u0000`;
+  });
+
+  text = text.replace(
+    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    '<a class="site-url" href="$2" target="_blank" rel="noopener">$1</a>'
+  );
+  text = text.replace(/\*\*\*(\S(?:.*?\S)?)\*\*\*/g, '<strong><em>$1</em></strong>');
+  text = text.replace(/\*\*(\S(?:.*?\S)?)\*\*/g, '<strong>$1</strong>');
+  text = text.replace(/(^|[\s(>])__(\S(?:.*?\S)?)__(?=$|[\s.,!?:;)<])/g, '$1<strong>$2</strong>');
+  text = text.replace(/~~(\S(?:.*?\S)?)~~/g, '<del>$1</del>');
+  text = text.replace(/(^|[^*])\*(\S(?:[^*\n]*?\S)?)\*(?=[^*]|$)/g, '$1<em>$2</em>');
+  text = text.replace(/(^|[\s(>])_(\S(?:[^_\n]*?\S)?)_(?=$|[\s.,!?:;)<])/g, '$1<em>$2</em>');
+
+  return text.replace(/\u0000IC(\d+)\u0000/g, (_m, idx) => inlineCodes[Number(idx)] || '');
+}
+
+function parseMdTableCells(line) {
+  return line
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((cell) => cell.trim());
+}
+
+function renderAiMarkdown(raw) {
+  const normalized = String(raw ?? '').replace(/\r\n?/g, '\n');
+  const codeBlocks = [];
+  const withPlaceholders = normalized.replace(/```([a-zA-Z0-9_+-]*)[ \t]*\n?([\s\S]*?)```/g, (_m, lang, code) => {
+    const idx = codeBlocks.length;
+    const cleanCode = String(code || '').replace(/\n$/, '');
+    const label = escapeHtml((lang || '').trim() || 'code');
+    codeBlocks.push(
+      `<div class="ai-code-block">` +
+        `<div class="ai-code-head">` +
+          `<span class="mono">${label}</span>` +
+          `<button type="button" class="btn btn-ghost btn-sm ai-copy-code-btn">Копировать</button>` +
+        `</div>` +
+        `<pre class="ai-code-pre mono"><code>${escapeHtml(cleanCode)}</code></pre>` +
+      `</div>`
+    );
+    return `\n\u0000CB${idx}\u0000\n`;
+  });
+
+  const lines = withPlaceholders.split('\n');
+  const out = [];
+  let i = 0;
+
+  const isTableSep = (line) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(line) || /^\s*\|\s*:?-{2,}:?\s*\|\s*$/.test(line);
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i++;
+      continue;
+    }
+
+    const cbMatch = trimmed.match(/^\u0000CB(\d+)\u0000$/);
+    if (cbMatch) {
+      out.push(codeBlocks[Number(cbMatch[1])] || '');
+      i++;
+      continue;
+    }
+
+    if (/^([-*_])\s*\1\s*\1[\s\-*_]*$/.test(trimmed)) {
+      out.push('<hr class="ai-md-hr" />');
+      i++;
+      continue;
+    }
+
+    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (hMatch) {
+      const level = hMatch[1].length;
+      out.push(`<div class="ai-md-h ai-md-h${level}">${formatAiInline(escapeHtml(hMatch[2]))}</div>`);
+      i++;
+      continue;
+    }
+
+    if (trimmed.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const headers = parseMdTableCells(trimmed);
+      i += 2;
+      const rows = [];
+      while (i < lines.length) {
+        const rowLine = lines[i].trim();
+        if (!rowLine || !rowLine.includes('|') || /^\u0000CB\d+\u0000$/.test(rowLine)) break;
+        rows.push(parseMdTableCells(rowLine));
+        i++;
+      }
+      const thHtml = headers.map((h) => `<th>${formatAiInline(escapeHtml(h))}</th>`).join('');
+      const bodyHtml = rows
+        .map((r) => `<tr>${headers.map((_h, colIdx) => `<td>${formatAiInline(escapeHtml(r[colIdx] ?? ''))}</td>`).join('')}</tr>`)
+        .join('');
+      out.push(`<div class="ai-md-table-wrap"><table class="ai-md-table"><thead><tr>${thHtml}</tr></thead><tbody>${bodyHtml}</tbody></table></div>`);
+      continue;
+    }
+
+    if (/^>\s?/.test(trimmed)) {
+      const quoteLines = [];
+      while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+        quoteLines.push(formatAiInline(escapeHtml(lines[i].trim().replace(/^>\s?/, ''))));
+        i++;
+      }
+      out.push(`<blockquote class="ai-md-quote">${quoteLines.join('<br>')}</blockquote>`);
+      continue;
+    }
+
+    if (/^[-*•]\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
+        items.push(`<li>${formatAiInline(escapeHtml(lines[i].trim().replace(/^[-*•]\s+/, '')))}</li>`);
+        i++;
+      }
+      out.push(`<ul class="ai-md-list">${items.join('')}</ul>`);
+      continue;
+    }
+
+    if (/^\d+[.)]\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length && /^\d+[.)]\s+/.test(lines[i].trim())) {
+        items.push(`<li>${formatAiInline(escapeHtml(lines[i].trim().replace(/^\d+[.)]\s+/, '')))}</li>`);
+        i++;
+      }
+      out.push(`<ol class="ai-md-list">${items.join('')}</ol>`);
+      continue;
+    }
+
+    const paraLines = [];
+    while (i < lines.length) {
+      const cur = lines[i].trim();
+      if (
+        !cur ||
+        /^\u0000CB\d+\u0000$/.test(cur) ||
+        /^#{1,4}\s+/.test(cur) ||
+        /^([-*_])\s*\1\s*\1[\s\-*_]*$/.test(cur) ||
+        /^>\s?/.test(cur) ||
+        /^[-*•]\s+/.test(cur) ||
+        /^\d+[.)]\s+/.test(cur) ||
+        (cur.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1]))
+      ) {
+        break;
+      }
+      paraLines.push(formatAiInline(escapeHtml(cur)));
+      i++;
+    }
+    if (paraLines.length > 0) {
+      const pHtml = paraLines.join('<br>').replace(/\u0000CB(\d+)\u0000/g, (_m, idx) => codeBlocks[Number(idx)] || '');
+      out.push(`<p class="ai-md-p">${pHtml}</p>`);
+    }
+  }
+
+  return out.join('');
+}
+
 function appendAiMessage(role, html) {
   const box = $('#aiChatBox');
   const div = document.createElement('div');
@@ -2548,7 +2709,8 @@ async function sendAiRequest(approvedCommand = null) {
     } else if (ev.type === 'needs_approval') {
       if (ev.reply) {
         const textDiv = document.createElement('div');
-        textDiv.textContent = ev.reply;
+        textDiv.className = 'ai-md';
+        textDiv.innerHTML = renderAiMarkdown(ev.reply);
         replyBody.appendChild(textDiv);
         state.aiMessages.push({ role: 'assistant', content: ev.reply });
       }
@@ -2560,7 +2722,8 @@ async function sendAiRequest(approvedCommand = null) {
     } else if (ev.type === 'done') {
       if (ev.reply) {
         const textDiv = document.createElement('div');
-        textDiv.textContent = ev.reply;
+        textDiv.className = 'ai-md';
+        textDiv.innerHTML = renderAiMarkdown(ev.reply);
         replyBody.appendChild(textDiv);
         state.aiMessages.push({ role: 'assistant', content: ev.reply });
       } else if (!stepsLive.children.length) {
@@ -2687,6 +2850,13 @@ $$('.ai-prompt-chip').forEach((btn) => {
     $('#aiInput').value = btn.dataset.prompt;
     $('#aiChatForm').requestSubmit();
   });
+});
+
+$('#aiChatBox').addEventListener('click', (e) => {
+  const btn = e.target.closest('.ai-copy-code-btn');
+  if (!btn) return;
+  const codeEl = btn.closest('.ai-code-block')?.querySelector('code');
+  if (codeEl) copyText(codeEl.textContent || '');
 });
 
 $('#btnAiClear').addEventListener('click', () => {

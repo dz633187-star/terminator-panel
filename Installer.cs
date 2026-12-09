@@ -54,7 +54,7 @@ namespace TerminatorSetup
 
     internal static class InstallCore
     {
-        public const string AppVersion = "1.4.3";
+        public const string AppVersion = "1.4.4";
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
