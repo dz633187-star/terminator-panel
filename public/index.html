@@ -13,10 +13,25 @@
 </head>
 <body>
   <div class="app-shell">
-    <!-- Browser-style Device Tab Bar -->
+    <!-- Browser-style Device Tab Bar + Integrated Window Titlebar -->
     <div class="device-tabs-bar" id="deviceTabsBar">
+      <div class="win-brand" id="winBrand" title="Terminator Panel">
+        <span class="win-brand-mark mono">&gt;_</span>
+      </div>
       <div class="device-tabs-list" id="deviceTabsList"></div>
-      <button class="device-tab-add" id="btnAddDeviceTab" title="Открыть вкладку для нового устройства">+</button>
+      <button type="button" class="device-tab-add" id="btnAddDeviceTab" title="Открыть вкладку для нового устройства">+</button>
+      <div class="win-drag-region" id="winDragRegion"></div>
+      <div class="win-controls hidden" id="winControls">
+        <button type="button" class="win-ctrl-btn" id="btnWinMin" title="Свернуть">
+          <svg width="10" height="10" viewBox="0 0 10 10"><path d="M0 5h10" stroke="currentColor" stroke-width="1.2"/></svg>
+        </button>
+        <button type="button" class="win-ctrl-btn" id="btnWinMax" title="Развернуть">
+          <svg id="iconWinMax" width="10" height="10" viewBox="0 0 10 10"><rect x="0.8" y="0.8" width="8.4" height="8.4" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
+        </button>
+        <button type="button" class="win-ctrl-btn win-ctrl-close" id="btnWinClose" title="Закрыть">
+          <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 1l8 8M9 1L1 9" stroke="currentColor" stroke-width="1.2"/></svg>
+        </button>
+      </div>
     </div>
 
     <!-- Top Instrument Bar -->
@@ -116,7 +131,7 @@
             <div class="meta-row"><span>ОС</span><span class="mono" id="railOs">—</span></div>
             <div class="meta-row"><span>Ядро</span><span class="mono" id="railKernel">—</span></div>
             <div class="meta-row"><span>Load</span><span class="mono" id="railLoad">—</span></div>
-            <div class="meta-row"><span>Версия</span><span class="mono" id="railVersion">v1.4.5</span></div>
+            <div class="meta-row"><span>Версия</span><span class="mono" id="railVersion">v1.4.6</span></div>
           </div>
         </div>
       </aside>
@@ -494,6 +509,28 @@
                   <input type="color" id="setAccentCustom" value="#F59E0B" title="Свой цвет" style="width:34px;height:28px;border:none;background:none;cursor:pointer" />
                 </div>
               </div>
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
+                <input type="checkbox" id="setTransparencyEnabled" />
+                <span>Включить прозрачность окна (по умолчанию выключено)</span>
+              </label>
+              <div id="transparencyControlsWrap" class="hidden" style="display:flex;flex-direction:column;gap:12px">
+                <label class="field">
+                  <span>Режим прозрачности</span>
+                  <select class="input" id="setWindowBackdrop">
+                    <option value="acrylic">Acrylic — матовое стекло (окна снизу + обои)</option>
+                    <option value="mica">Mica — мягкие обои рабочего стола</option>
+                    <option value="mica-alt">Mica Alt — насыщенные обои</option>
+                    <option value="none">Просто полупрозрачность окна (без размытия)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <div style="display:flex;justify-content:space-between;align-items:center">
+                    <span>Плотность / непрозрачность</span>
+                    <span class="mono" id="setWindowOpacityVal">85%</span>
+                  </div>
+                  <input type="range" class="range-input" id="setWindowOpacity" min="60" max="100" step="1" value="85" />
+                </label>
+              </div>
             </div>
 
             <div class="panel settings-card">
@@ -519,7 +556,7 @@
 
             <div class="panel settings-card">
               <h2>О программе и обновления</h2>
-              <div class="meta-row"><span>Текущая версия</span><span class="mono" id="setVersionLabel">v1.4.5</span></div>
+              <div class="meta-row"><span>Текущая версия</span><span class="mono" id="setVersionLabel">v1.4.6</span></div>
               <div class="meta-row"><span>Репозиторий</span><a class="site-url mono" href="https://github.com/dz633187-star/terminator-panel" target="_blank" rel="noopener">GitHub</a></div>
               <div class="key-hint mono" id="setUpdateStatus">Нажмите «Проверить обновления»</div>
               <div class="hidden" id="updateProgressWrap" style="display:flex;flex-direction:column;gap:6px">

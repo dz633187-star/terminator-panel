@@ -16,6 +16,9 @@ const state = {
   autoConnect: true,
   theme: 'dark',
   accentColor: '#F59E0B',
+  windowTransparency: false,
+  windowBackdrop: 'acrylic',
+  windowOpacity: 85,
   aiBaseUrl: 'http://127.0.0.1:1234/v1',
   aiApiKey: '',
   aiModel: '',
@@ -220,6 +223,9 @@ async function loadAppSettings() {
     const s = res.settings || {};
     if (s.theme) state.theme = s.theme;
     if (s.accentColor) state.accentColor = s.accentColor;
+    if (typeof s.windowTransparency === 'boolean') state.windowTransparency = s.windowTransparency;
+    if (s.windowBackdrop) state.windowBackdrop = s.windowBackdrop;
+    if (s.windowOpacity !== undefined) state.windowOpacity = Number(s.windowOpacity) || 85;
     if (s.pollIntervalMs) state.pollIntervalMs = Number(s.pollIntervalMs) || 2000;
     if (typeof s.autoConnect === 'boolean') state.autoConnect = s.autoConnect;
     if (s.aiBaseUrl !== undefined) state.aiBaseUrl = s.aiBaseUrl;
@@ -237,6 +243,9 @@ async function saveAppSettings() {
       body: JSON.stringify({
         theme: state.theme,
         accentColor: state.accentColor,
+        windowTransparency: state.windowTransparency,
+        windowBackdrop: state.windowBackdrop,
+        windowOpacity: state.windowOpacity,
         pollIntervalMs: state.pollIntervalMs,
         autoConnect: state.autoConnect,
         aiBaseUrl: state.aiBaseUrl,
@@ -1844,10 +1853,27 @@ $('#passForm').addEventListener('submit', async (e) => {
 });
 
 function applyAppearance() {
+  const enabled = Boolean(state.windowTransparency);
+  const op = Math.max(60, Math.min(100, Number(state.windowOpacity) || 85));
+  state.windowOpacity = op;
+  const effectiveBackdrop = enabled ? (state.windowBackdrop || 'acrylic') : 'none';
+  const effectiveOpacity = enabled ? op : 100;
+  const t = (op - 60) / 40;
+
   document.documentElement.setAttribute('data-theme', state.theme);
+  document.documentElement.setAttribute('data-backdrop', effectiveBackdrop);
   document.documentElement.style.setProperty('--accent-amber', state.accentColor);
+  document.documentElement.style.setProperty('--glass-canvas-alpha', (0.12 + t * 0.50).toFixed(2));
+  document.documentElement.style.setProperty('--glass-panel-alpha', (0.24 + t * 0.52).toFixed(2));
+  document.documentElement.style.setProperty('--glass-elevated-alpha', (0.34 + t * 0.52).toFixed(2));
+
   $('#setTheme').value = state.theme;
   $('#setAccentCustom').value = state.accentColor;
+  if ($('#setTransparencyEnabled')) $('#setTransparencyEnabled').checked = enabled;
+  if ($('#transparencyControlsWrap')) $('#transparencyControlsWrap').classList.toggle('hidden', !enabled);
+  if ($('#setWindowBackdrop')) $('#setWindowBackdrop').value = state.windowBackdrop || 'acrylic';
+  if ($('#setWindowOpacity')) $('#setWindowOpacity').value = String(op);
+  if ($('#setWindowOpacityVal')) $('#setWindowOpacityVal').textContent = `${op}%`;
   $('#setPollInterval').value = String(state.pollIntervalMs);
   $('#setAutoConnect').checked = state.autoConnect;
   if ($('#setAiBaseUrl')) $('#setAiBaseUrl').value = state.aiBaseUrl || 'http://127.0.0.1:1234/v1';
@@ -1858,6 +1884,11 @@ function applyAppearance() {
   $$('#accentSwatches .swatch').forEach((sw) => {
     sw.classList.toggle('active', sw.dataset.color.toLowerCase() === state.accentColor.toLowerCase());
   });
+  if (window.chrome && window.chrome.webview) {
+    try {
+      window.chrome.webview.postMessage(`win:appearance:${state.theme}|${effectiveBackdrop}|${effectiveOpacity}`);
+    } catch (_) {}
+  }
 }
 
 $('#savedServersSelect').addEventListener('change', (e) => {
@@ -1976,6 +2007,29 @@ $('#setTheme').addEventListener('change', (e) => {
   applyAppearance();
 });
 
+$('#setTransparencyEnabled')?.addEventListener('change', (e) => {
+  state.windowTransparency = e.target.checked;
+  saveAppSettings();
+  applyAppearance();
+});
+
+$('#setWindowBackdrop')?.addEventListener('change', (e) => {
+  state.windowBackdrop = e.target.value;
+  saveAppSettings();
+  applyAppearance();
+});
+
+$('#setWindowOpacity')?.addEventListener('input', (e) => {
+  state.windowOpacity = Number(e.target.value) || 85;
+  applyAppearance();
+});
+
+$('#setWindowOpacity')?.addEventListener('change', (e) => {
+  state.windowOpacity = Number(e.target.value) || 85;
+  saveAppSettings();
+  applyAppearance();
+});
+
 $('#accentSwatches').addEventListener('click', (e) => {
   const sw = e.target.closest('.swatch');
   if (!sw) return;
@@ -2005,6 +2059,9 @@ $('#setAutoConnect').addEventListener('change', (e) => {
 $('#btnResetSettings').addEventListener('click', () => {
   state.theme = 'dark';
   state.accentColor = '#F59E0B';
+  state.windowTransparency = false;
+  state.windowBackdrop = 'acrylic';
+  state.windowOpacity = 85;
   state.pollIntervalMs = 2000;
   state.autoConnect = true;
   saveAppSettings();
@@ -2043,7 +2100,7 @@ async function checkAppUpdate(manual = false) {
       statusEl.textContent = `Доступна новая версия: v${res.latestVersion}`;
     } else {
       state.updateInfo = null;
-      statusEl.textContent = `Установлена актуальная версия (v${res.currentVersion || '1.4.5'})`;
+      statusEl.textContent = `Установлена актуальная версия (v${res.currentVersion || '1.4.6'})`;
       if (manual) toast('У вас последняя версия');
     }
   } catch (err) {
@@ -2868,7 +2925,58 @@ $('#btnAiClear').addEventListener('click', () => {
     </div>`;
 });
 
+function initWindowTitlebar() {
+  const wv = window.chrome && window.chrome.webview;
+  if (!wv) return;
+  const controls = $('#winControls');
+  if (controls) controls.classList.remove('hidden');
+
+  const post = (msg) => {
+    try { wv.postMessage(msg); } catch (_) {}
+  };
+
+  $('#btnWinMin')?.addEventListener('click', () => post('win:minimize'));
+  $('#btnWinMax')?.addEventListener('click', () => post('win:maximize'));
+  $('#btnWinClose')?.addEventListener('click', () => post('win:close'));
+
+  const bindDrag = (el) => {
+    if (!el) return;
+    el.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      if (e.detail === 2) {
+        post('win:maximize');
+      } else {
+        post('win:drag');
+      }
+    });
+  };
+  bindDrag($('#winDragRegion'));
+  bindDrag($('#winBrand'));
+
+  const setMaxIcon = (isMax) => {
+    const icon = $('#iconWinMax');
+    const btn = $('#btnWinMax');
+    if (icon) {
+      icon.innerHTML = isMax
+        ? '<rect x="0.8" y="2.4" width="6.8" height="6.8" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M2.6 2.4V0.8h6.6v6.6H7.6" fill="none" stroke="currentColor" stroke-width="1.2"/>'
+        : '<rect x="0.8" y="0.8" width="8.4" height="8.4" fill="none" stroke="currentColor" stroke-width="1.2"/>';
+    }
+    if (btn) btn.title = isMax ? 'Восстановить' : 'Развернуть';
+  };
+
+  wv.addEventListener('message', (ev) => {
+    if (ev.data === 'window:maximized') setMaxIcon(true);
+    else if (ev.data === 'window:normal') setMaxIcon(false);
+  });
+
+  post('win:getstate');
+  const effectiveBackdrop = state.windowTransparency ? (state.windowBackdrop || 'acrylic') : 'none';
+  const effectiveOpacity = state.windowTransparency ? (state.windowOpacity || 85) : 100;
+  post(`win:appearance:${state.theme}|${effectiveBackdrop}|${effectiveOpacity}`);
+}
+
 // Init
+initWindowTitlebar();
 applyAppearance();
 populateSiteSelect();
 updateLiveButton();
