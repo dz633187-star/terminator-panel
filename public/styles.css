@@ -1059,12 +1059,15 @@ h3 {
 }
 
 .ai-msg {
-  padding: 11px 14px;
+  padding: 10px 14px;
   border-radius: 8px;
   border: 1px solid var(--border-hairline);
   background: var(--bg-canvas);
   max-width: 88%;
-  white-space: pre-wrap;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  white-space: normal;
   word-break: break-word;
 }
 
@@ -1082,11 +1085,26 @@ h3 {
   font-size: 11px;
   font-weight: 600;
   color: var(--accent-amber);
-  margin-bottom: 4px;
+  line-height: 1.2;
+}
+
+.ai-user-text {
+  white-space: pre-wrap;
+}
+
+.ai-steps-live {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ai-steps-live:empty,
+.ai-reply-body:empty {
+  display: none;
 }
 
 .ai-cmd-block {
-  margin: 8px 0;
+  margin: 0;
   padding: 8px 10px;
   background: #0d0e11;
   border: 1px solid var(--border-hairline);
@@ -1136,7 +1154,7 @@ h3 {
 }
 
 .ai-trace {
-  margin: 6px 0 8px;
+  margin: 0;
   border: 1px solid var(--border-hairline);
   border-radius: 6px;
   background: var(--bg-panel);

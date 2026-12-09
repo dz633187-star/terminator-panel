@@ -2043,7 +2043,7 @@ async function checkAppUpdate(manual = false) {
       statusEl.textContent = `Доступна новая версия: v${res.latestVersion}`;
     } else {
       state.updateInfo = null;
-      statusEl.textContent = `Установлена актуальная версия (v${res.currentVersion || '1.4.4'})`;
+      statusEl.textContent = `Установлена актуальная версия (v${res.currentVersion || '1.4.5'})`;
       if (manual) toast('У вас последняя версия');
     }
   } catch (err) {
@@ -2834,7 +2834,7 @@ $('#aiChatForm').addEventListener('submit', async (e) => {
   if (!state.connected) return toast('Сначала подключитесь к серверу по SSH', 'err');
   inp.value = '';
   state.aiMessages.push({ role: 'user', content: text });
-  appendAiMessage('user', `<div>${escapeHtml(text)}</div>`);
+  appendAiMessage('user', `<div class="ai-user-text">${escapeHtml(text)}</div>`);
   await sendAiRequest();
 });
 
