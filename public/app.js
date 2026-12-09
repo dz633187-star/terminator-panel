@@ -2100,7 +2100,7 @@ async function checkAppUpdate(manual = false) {
       statusEl.textContent = `Доступна новая версия: v${res.latestVersion}`;
     } else {
       state.updateInfo = null;
-      statusEl.textContent = `Установлена актуальная версия (v${res.currentVersion || '1.4.6'})`;
+      statusEl.textContent = `Установлена актуальная версия (v${res.currentVersion || '1.4.7'})`;
       if (manual) toast('У вас последняя версия');
     }
   } catch (err) {

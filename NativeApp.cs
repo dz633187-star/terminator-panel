@@ -53,6 +53,10 @@ namespace TerminatorApp
         private const int DWMSBT_MAINWINDOW = 2;
         private const int DWMSBT_TRANSIENTWINDOW = 3;
         private const int DWMSBT_TABBEDWINDOW = 4;
+        private const int WS_SYSMENU = 0x00080000;
+        private const int WS_THICKFRAME = 0x00040000;
+        private const int WS_MINIMIZEBOX = 0x00020000;
+        private const int WS_MAXIMIZEBOX = 0x00010000;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct RECT
@@ -185,6 +189,16 @@ namespace TerminatorApp
             Load += OnFormLoad;
             Resize += OnFormResize;
             FormClosed += OnFormClosed;
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.Style = (cp.Style | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX) & ~WS_SYSMENU;
+                return cp;
+            }
         }
 
         private void OnFormResize(object sender, EventArgs e)

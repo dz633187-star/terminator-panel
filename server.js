@@ -1261,14 +1261,16 @@ app.post('/api/ai/chat', async (req, res) => {
       role: 'system',
       content:
         `Ты — AI-ассистент системного администратора Linux-сервера (${s.config.username}@${s.config.host}). ` +
-        `У тебя есть инструмент run_ssh_command для выполнения команд на сервере. ` +
-        `Если модель не поддерживает function calling, можешь написать ровно одну строку вида [RUN: команда] и дождаться результата. ` +
-        `Выполняй запросы пользователя (например, установка пакетов через apt/sudo, проверка логов, docker, настройка сервисов), ` +
-        `проверяй результат и отвечай кратко на русском языке.`,
+        `У тебя есть инструмент run_ssh_command для выполнения bash-команд на сервере. ` +
+        `Если модель не поддерживает function calling, напиши ровно одну строку с РЕАЛЬНОЙ командой Linux, например: [RUN: df -h]. ` +
+        `Никогда не пиши слово-заглушку "command" или "команда" вместо реальной команды и никогда не выдумывай exitCode, STDOUT или STDERR — результат пришлёт сервер. ` +
+        `Выполняй запросы пользователя (apt/sudo, логи, docker, диски, сервисы), проверяй результат и отвечай кратко на русском языке.`,
     };
 
     const conversation = [sysPrompt, ...userMessages];
     const executedSteps = [];
+    const PLACEHOLDER_CMDS = new Set(['', 'command', 'cmd', 'команда', 'ваша команда', 'bash', 'shell', '...', '<command>', '<команда>']);
+    let placeholderRetries = 0;
 
     if (approvedCommand) {
       emit({ type: 'command_start', step: 0, command: approvedCommand, approved: true });
@@ -1319,11 +1321,28 @@ app.post('/api/ai/chat', async (req, res) => {
         if (runMatch) cmdToRun = runMatch[1].trim();
       }
 
-      if (cmdToRun && cleanContent) {
-        const note = cleanContent.replace(/\[RUN:\s*[^\]]+\]/gi, '').trim();
-        if (note) {
-          emit({ type: 'thought_note', step: step + 1, text: note });
+      if (cmdToRun && PLACEHOLDER_CMDS.has(String(cmdToRun).trim().toLowerCase())) {
+        if (placeholderRetries < 1) {
+          placeholderRetries += 1;
+          emit({ type: 'step', step: step + 1, message: 'Повтор запроса: модель вернула шаблон вместо реальной команды...' });
+          conversation.push({ role: 'assistant', content: msg.content || '' });
+          conversation.push({
+            role: 'user',
+            content: 'Укажи конкретную bash-команду Linux (например, df -h), а не слово "command", и не выдумывай STDOUT/exitCode.',
+          });
+          continue;
         }
+        cmdToRun = null;
+      }
+
+      const cleanNote = (cleanContent || '')
+        .replace(/\[RUN:\s*[^\]]+\]/gi, '')
+        .replace(/\[COMMAND EXECUTED SUCCESSFULLY\]/gi, '')
+        .trim();
+      const isFabricatedOutput = /exitCode\s*=|^\s*STDOUT:/im.test(cleanNote);
+
+      if (cmdToRun && cleanNote && !isFabricatedOutput) {
+        emit({ type: 'thought_note', step: step + 1, text: cleanNote });
       }
 
       if (!cmdToRun) {
@@ -1340,7 +1359,7 @@ app.post('/api/ai/chat', async (req, res) => {
       }
 
       if (!autoExec) {
-        const approvalReply = cleanContent || '';
+        const approvalReply = cleanNote && !isFabricatedOutput ? cleanNote : '';
         if (isStreaming) {
           emit({ type: 'needs_approval', pendingCommand: cmdToRun, reply: approvalReply, steps: executedSteps });
           return res.end();
