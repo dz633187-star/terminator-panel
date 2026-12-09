@@ -2100,7 +2100,7 @@ async function checkAppUpdate(manual = false) {
       statusEl.textContent = `Доступна новая версия: v${res.latestVersion}`;
     } else {
       state.updateInfo = null;
-      statusEl.textContent = `Установлена актуальная версия (v${res.currentVersion || '1.4.7'})`;
+      statusEl.textContent = `Установлена актуальная версия (v${res.currentVersion || '1.4.8'})`;
       if (manual) toast('У вас последняя версия');
     }
   } catch (err) {
@@ -2763,6 +2763,16 @@ async function sendAiRequest(approvedCommand = null) {
         `Завершено: $ ${ev.command} → exit ${ev.code}${durText}`,
         ev.code === 0 ? '' : 'ai-trace-err'
       );
+      const histOut = String(ev.stdout || '').trim().slice(0, 2000);
+      const histErr = String(ev.stderr || '').trim().slice(0, 1000);
+      state.aiMessages.push({ role: 'assistant', content: `Выполнена команда: \`${ev.command}\`` });
+      state.aiMessages.push({
+        role: 'user',
+        content: `Результат команды \`${ev.command}\` (exitCode=${ev.code}):\nSTDOUT:\n${histOut || '(пустой вывод)'}${histErr ? `\nSTDERR:\n${histErr}` : ''}`,
+      });
+      if (state.aiMessages.length > 40) {
+        state.aiMessages.splice(0, state.aiMessages.length - 40);
+      }
     } else if (ev.type === 'needs_approval') {
       if (ev.reply) {
         const textDiv = document.createElement('div');

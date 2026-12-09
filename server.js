@@ -1227,6 +1227,26 @@ function extractThinkingAndReply(msg) {
   };
 }
 
+function formatSshToolResult(command, execOut) {
+  const code = Number(execOut?.code ?? 0);
+  const stdoutText = String(execOut?.stdout || '').trim().slice(0, 4000);
+  const stderrText = String(execOut?.stderr || '').trim().slice(0, 2000);
+  const lines = [
+    `Команда: \`${command}\``,
+    `Статус: ${code === 0 ? 'УСПЕХ (exitCode=0)' : `ОШИБКА (exitCode=${code})`}`,
+    `STDOUT:\n${stdoutText || '(пустой вывод)'}`,
+  ];
+  if (stderrText) {
+    lines.push(`STDERR:\n${stderrText}`);
+  }
+  if (code !== 0) {
+    lines.push('Внимание: команда завершилась с ошибкой. Проанализируй STDERR, объясни причину или предложи другую/исправленную команду. Не повторяй эту же команду без изменений.');
+  } else if (!stdoutText && !stderrText) {
+    lines.push('Внимание: команда завершилась с exitCode=0, но ничего не вывела. Проверь, действительно ли задача выполнена; если нужна информация, выбери другую подходящую команду и не повторяй эту же команду снова.');
+  }
+  return lines.join('\n');
+}
+
 app.post('/api/ai/chat', async (req, res) => {
   const sessionId = getSessionId(req);
   const s = ssh.getSession(sessionId);
@@ -1264,13 +1284,23 @@ app.post('/api/ai/chat', async (req, res) => {
         `У тебя есть инструмент run_ssh_command для выполнения bash-команд на сервере. ` +
         `Если модель не поддерживает function calling, напиши ровно одну строку с РЕАЛЬНОЙ командой Linux, например: [RUN: df -h]. ` +
         `Никогда не пиши слово-заглушку "command" или "команда" вместо реальной команды и никогда не выдумывай exitCode, STDOUT или STDERR — результат пришлёт сервер. ` +
+        `После каждой команды внимательно анализируй exitCode, STDOUT и STDERR. Если команда завершилась с ошибкой или дала пустой вывод, не повторяй её заново — объясни проблему или подбери другую команду. ` +
         `Выполняй запросы пользователя (apt/sudo, логи, docker, диски, сервисы), проверяй результат и отвечай кратко на русском языке.`,
     };
 
     const conversation = [sysPrompt, ...userMessages];
     const executedSteps = [];
+    const executedCommands = new Set();
+    for (const um of userMessages) {
+      if (typeof um?.content === 'string') {
+        const prevMatch = um.content.match(/Результат (?:выполнения )?команды `([^`]+)`/);
+        if (prevMatch) executedCommands.add(prevMatch[1].trim());
+      }
+    }
+
     const PLACEHOLDER_CMDS = new Set(['', 'command', 'cmd', 'команда', 'ваша команда', 'bash', 'shell', '...', '<command>', '<команда>']);
     let placeholderRetries = 0;
+    let repeatRetries = 0;
 
     if (approvedCommand) {
       emit({ type: 'command_start', step: 0, command: approvedCommand, approved: true });
@@ -1282,7 +1312,8 @@ app.post('/api/ai/chat', async (req, res) => {
         execOut = { code: 1, stdout: '', stderr: err.message };
       }
       const durationMs = Date.now() - t0;
-      const outText = `exitCode=${execOut.code}\nSTDOUT:\n${(execOut.stdout || '').slice(0, 4000)}\nSTDERR:\n${(execOut.stderr || '').slice(0, 2000)}`;
+      const outText = formatSshToolResult(approvedCommand, execOut);
+      executedCommands.add(approvedCommand.trim());
       executedSteps.push({ command: approvedCommand, code: execOut.code, stdout: execOut.stdout, stderr: execOut.stderr, durationMs });
       emit({
         type: 'command_done',
@@ -1293,7 +1324,7 @@ app.post('/api/ai/chat', async (req, res) => {
         stderr: execOut.stderr,
         durationMs,
       });
-      conversation.push({ role: 'user', content: `Результат выполнения команды \`${approvedCommand}\`:\n${outText}` });
+      conversation.push({ role: 'user', content: outText });
     }
 
     for (let step = 0; step < 6; step++) {
@@ -1333,6 +1364,46 @@ app.post('/api/ai/chat', async (req, res) => {
           continue;
         }
         cmdToRun = null;
+      }
+
+      if (cmdToRun && executedCommands.has(String(cmdToRun).trim())) {
+        const dupCmd = String(cmdToRun).trim();
+        if (repeatRetries < 1) {
+          repeatRetries += 1;
+          emit({ type: 'step', step: step + 1, message: `Повтор запроса: команда "${dupCmd}" уже выполнялась...` });
+          const repeatWarning = `Команда \`${dupCmd}\` уже выполнялась ранее и её результат уже получен выше. Не повторяй ту же команду! Проанализируй результат и либо предложи ДРУГУЮ команду, либо дай итоговый ответ пользователю.`;
+          if (toolCall) {
+            conversation.push(msg);
+            conversation.push({ role: 'tool', tool_call_id: toolCall.id, content: repeatWarning });
+          } else {
+            conversation.push({ role: 'assistant', content: msg.content || '' });
+            conversation.push({ role: 'user', content: repeatWarning });
+          }
+          continue;
+        }
+
+        emit({ type: 'step', step: step + 1, message: 'Остановка повтора команды, формирование итогового ответа...' });
+        const summaryCompletion = await callLlmCompletions({
+          baseUrl,
+          apiKey,
+          model,
+          messages: [
+            ...conversation,
+            {
+              role: 'user',
+              content: 'Больше не вызывай команды. Кратко проанализируй полученные выше результаты и ответь пользователю на русском языке.',
+            },
+          ],
+          useTools: false,
+        });
+        const summaryMsg = summaryCompletion.choices?.[0]?.message;
+        const parsedSummary = extractThinkingAndReply(summaryMsg || {});
+        const forcedReply = parsedSummary.cleanContent || summaryMsg?.content || 'Не удалось подобрать другую команду. Проверьте вывод уже выполненных команд выше.';
+        if (isStreaming) {
+          emit({ type: 'done', reply: forcedReply, steps: executedSteps });
+          return res.end();
+        }
+        return res.json({ ok: true, reply: forcedReply, steps: executedSteps });
       }
 
       const cleanNote = (cleanContent || '')
@@ -1383,6 +1454,7 @@ app.post('/api/ai/chat', async (req, res) => {
       }
       const durationMs = Date.now() - t0;
 
+      executedCommands.add(String(cmdToRun).trim());
       executedSteps.push({ command: cmdToRun, code: execOut.code, stdout: execOut.stdout, stderr: execOut.stderr, durationMs });
       emit({
         type: 'command_done',
@@ -1393,14 +1465,14 @@ app.post('/api/ai/chat', async (req, res) => {
         stderr: execOut.stderr,
         durationMs,
       });
-      const toolResult = `exitCode=${execOut.code}\nSTDOUT:\n${(execOut.stdout || '').slice(0, 4000)}\nSTDERR:\n${(execOut.stderr || '').slice(0, 2000)}`;
+      const toolResult = formatSshToolResult(cmdToRun, execOut);
 
       if (toolCall) {
         conversation.push(msg);
         conversation.push({ role: 'tool', tool_call_id: toolCall.id, content: toolResult });
       } else {
         conversation.push({ role: 'assistant', content: msg.content });
-        conversation.push({ role: 'user', content: `Результат выполнения \`${cmdToRun}\`:\n${toolResult}` });
+        conversation.push({ role: 'user', content: toolResult });
       }
     }
 
