@@ -1,0 +1,1253 @@
+package com.terminator.panel
+
+import android.os.Build
+import com.jcraft.jsch.ChannelSftp
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.Vector
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.random.Random
+
+class PanelApiHandler(
+    private val store: DataStore,
+    private val ssh: SshManager
+) {
+    companion object {
+        const val APP_VERSION = "1.0.0"
+        const val GITHUB_REPO = "dz633187-star/terminator-panel"
+    }
+
+    private val startTimeMs = System.currentTimeMillis()
+    @Volatile var localPort: Int = 0
+
+    fun handle(req: HttpRequest): HttpResponse {
+        val p = req.path
+        val m = req.method
+        return try {
+            when {
+                m == "GET" && p == "/api/app/update-check" -> handleUpdateCheck()
+                m == "GET" && p == "/api/status" -> okJson(ssh.getStatusJson(getSessionId(req)))
+                m == "POST" && p == "/api/connect" -> handleConnect(req)
+                m == "POST" && p == "/api/disconnect" -> handleDisconnect(req)
+                m == "POST" && p == "/api/setup-ssh-key" -> handleSetupKey(req)
+                m == "GET" && p == "/api/diagnostics" -> handleDiagnostics(req)
+                m == "GET" && p == "/api/telemetry" -> handleTelemetry(req)
+                m == "GET" && p == "/api/docker" -> handleDockerList(req)
+                m == "GET" && p == "/api/docker/df" -> handleDockerDf(req)
+                m == "POST" && p == "/api/docker/prune" -> handleDockerPrune(req)
+                m == "POST" && p.startsWith("/api/docker/compose/") -> handleDockerCompose(req, p.removePrefix("/api/docker/compose/"))
+                m == "GET" && p.startsWith("/api/docker/") && p.endsWith("/logs") -> {
+                    val id = p.removePrefix("/api/docker/").removeSuffix("/logs")
+                    handleDockerLogs(req, id)
+                }
+                m == "POST" && p.startsWith("/api/docker/") -> {
+                    val rest = p.removePrefix("/api/docker/").split("/")
+                    if (rest.size == 2) handleDockerAction(req, rest[0], rest[1])
+                    else errJson(404, "Not found")
+                }
+                m == "GET" && p == "/api/sites" -> handleSites(req)
+                m == "POST" && p == "/api/sites/check" -> handleSitesCheck(req)
+                m == "GET" && p == "/api/passwords" -> handlePasswordsList()
+                m == "POST" && p == "/api/passwords/import" -> handlePasswordsImport(req)
+                m == "POST" && p == "/api/passwords" -> handlePasswordsCreate(req)
+                m == "PUT" && p.startsWith("/api/passwords/") -> handlePasswordsUpdate(req, p.removePrefix("/api/passwords/"))
+                m == "DELETE" && p.startsWith("/api/passwords/") -> handlePasswordsDelete(p.removePrefix("/api/passwords/"))
+                m == "GET" && p == "/api/servers" -> handleServersList()
+                m == "POST" && p == "/api/servers/import" -> handleServersImport(req)
+                m == "POST" && p == "/api/servers" -> handleServersSave(req)
+                m == "DELETE" && p.startsWith("/api/servers/") -> handleServersDelete(p.removePrefix("/api/servers/"))
+                m == "GET" && p == "/api/settings" -> okJson(JSONObject().put("settings", store.readSettings()))
+                m == "POST" && p == "/api/settings" -> handleSettingsSave(req)
+                m == "GET" && p == "/api/sftp/list" -> handleSftpList(req)
+                m == "GET" && p == "/api/sftp/read" -> handleSftpRead(req)
+                m == "POST" && p == "/api/sftp/write" -> handleSftpWrite(req)
+                m == "GET" && p == "/api/sftp/download" -> handleSftpDownload(req)
+                m == "POST" && p == "/api/sftp/mkdir" -> handleSftpMkdir(req)
+                m == "POST" && p == "/api/sftp/delete" -> handleSftpDelete(req)
+                m == "GET" && p == "/api/services" -> handleServicesList(req)
+                m == "POST" && p.startsWith("/api/services/") -> {
+                    val rest = p.removePrefix("/api/services/").split("/")
+                    if (rest.size == 2) handleServiceAction(req, rest[0], rest[1])
+                    else errJson(404, "Not found")
+                }
+                else -> errJson(404, "API route not found: $m $p")
+            }
+        } catch (err: NotConnectedException) {
+            HttpResponse.json(
+                401,
+                JSONObject()
+                    .put("ok", false)
+                    .put("code", "NOT_CONNECTED")
+                    .put("error", "Сначала подключитесь по SSH к серверу")
+                    .toString()
+            )
+        } catch (err: Exception) {
+            store.recordLog("error", "api", err.message ?: "Internal error")
+            errJson(500, err.message ?: "Internal error")
+        }
+    }
+
+    private fun okJson(obj: JSONObject): HttpResponse {
+        obj.put("ok", true)
+        return HttpResponse.json(200, obj.toString())
+    }
+
+    private fun errJson(status: Int, message: String, extra: JSONObject? = null): HttpResponse {
+        val obj = extra ?: JSONObject()
+        obj.put("ok", false)
+        obj.put("error", message)
+        return HttpResponse.json(status, obj.toString())
+    }
+
+    private fun parseBody(req: HttpRequest): JSONObject {
+        val txt = req.bodyText().trim()
+        if (txt.isEmpty()) return JSONObject()
+        return try {
+            JSONObject(txt)
+        } catch (_: Exception) {
+            JSONObject()
+        }
+    }
+
+    private fun getSessionId(req: HttpRequest, body: JSONObject? = null): String {
+        val h = req.headers["x-session-id"]
+        if (!h.isNullOrBlank()) return h
+        val q = req.query["sessionId"]
+        if (!q.isNullOrBlank()) return q
+        val b = body?.optString("sessionId")
+        if (!b.isNullOrBlank()) return b
+        return "default"
+    }
+
+    private fun nowIso(): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        return fmt.format(Date())
+    }
+
+    private fun newId(): String {
+        val chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+        val suffix = (1..5).map { chars[Random.nextInt(chars.length)] }.joinToString("")
+        return "${System.currentTimeMillis()}-$suffix"
+    }
+
+    private fun handleUpdateCheck(): HttpResponse {
+        return okJson(
+            JSONObject()
+                .put("currentVersion", APP_VERSION)
+                .put("latestVersion", APP_VERSION)
+                .put("hasUpdate", false)
+        )
+    }
+
+    private fun handleConnect(req: HttpRequest): HttpResponse {
+        val body = parseBody(req)
+        val sessionId = getSessionId(req, body)
+        return try {
+            val status = ssh.connect(
+                sessionId = sessionId,
+                host = body.optString("host", null),
+                port = if (body.has("port")) body.optInt("port", 22) else null,
+                username = body.optString("username", null),
+                password = body.optString("password", null),
+                passphrase = body.optString("passphrase", null),
+                useKey = if (body.has("useKey")) body.optBoolean("useKey", true) else true
+            )
+            store.recordLog("info", "ssh", "Connected ${status.optString("username")}@${status.optString("host")}:${status.optInt("port")} (session=$sessionId)")
+            okJson(status)
+        } catch (err: Exception) {
+            store.recordLog("error", "ssh", "Connect failed ($sessionId): ${err.message}")
+            errJson(400, err.message ?: "Не удалось подключиться по SSH", ssh.getStatusJson(sessionId))
+        }
+    }
+
+    private fun handleDisconnect(req: HttpRequest): HttpResponse {
+        val body = parseBody(req)
+        val sessionId = getSessionId(req, body)
+        ssh.disconnect(sessionId)
+        store.recordLog("info", "ssh", "Disconnected session $sessionId")
+        return okJson(ssh.getStatusJson(sessionId))
+    }
+
+    private fun handleSetupKey(req: HttpRequest): HttpResponse {
+        val body = parseBody(req)
+        val sessionId = getSessionId(req, body)
+        return try {
+            val status = ssh.installPublicKey(
+                sessionId = sessionId,
+                host = body.optString("host", null),
+                port = if (body.has("port")) body.optInt("port", 22) else null,
+                username = body.optString("username", null),
+                password = body.optString("password", null)
+            )
+            store.recordLog("info", "ssh", "Public key installed on ${status.optString("host")}")
+            okJson(status)
+        } catch (err: Exception) {
+            store.recordLog("error", "ssh", "Key setup failed: ${err.message}")
+            errJson(400, err.message ?: "Не удалось установить SSH-ключ")
+        }
+    }
+
+    private fun handleDiagnostics(req: HttpRequest): HttpResponse {
+        val sessionId = getSessionId(req)
+        val session = ssh.getSession(sessionId)
+        val serversData = store.readServers()
+        val passwordsData = store.readPasswords()
+
+        val pingJson = JSONObject()
+        if (!session.connected || session.session?.isConnected != true) {
+            pingJson.put("ok", false).put("skipped", true).put("reason", "not_connected")
+        } else {
+            val t0 = System.currentTimeMillis()
+            try {
+                val out = ssh.exec("echo pong", 5000, sessionId)
+                pingJson.put("ok", out.stdout.trim() == "pong")
+                    .put("latencyMs", System.currentTimeMillis() - t0)
+                    .put("error", if (out.code == 0) "" else out.stderr)
+            } catch (err: Exception) {
+                pingJson.put("ok", false)
+                    .put("latencyMs", System.currentTimeMillis() - t0)
+                    .put("error", err.message ?: "SSH ping failed")
+            }
+        }
+
+        val ghJson = JSONObject()
+        val ghT0 = System.currentTimeMillis()
+        try {
+            val conn = (URL("https://api.github.com/repos/$GITHUB_REPO/releases/latest").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5000
+                readTimeout = 5000
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("User-Agent", "TerminatorPanel-Android")
+            }
+            val code = conn.responseCode
+            var tag = ""
+            if (code in 200..299) {
+                val txt = conn.inputStream.bufferedReader().use { it.readText() }
+                tag = JSONObject(txt).optString("tag_name", "")
+            }
+            conn.disconnect()
+            ghJson.put("ok", code in 200..299)
+                .put("status", code)
+                .put("latencyMs", System.currentTimeMillis() - ghT0)
+                .put("latestTag", tag)
+                .put("error", if (code in 200..299) "" else "HTTP $code")
+        } catch (err: Exception) {
+            ghJson.put("ok", false)
+                .put("status", 0)
+                .put("latencyMs", System.currentTimeMillis() - ghT0)
+                .put("latestTag", "")
+                .put("error", err.message ?: "Network error")
+        }
+
+        val rt = Runtime.getRuntime()
+        val usedMemMb = ((rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)).toInt()
+        val maxMemMb = (rt.maxMemory() / (1024 * 1024)).toInt()
+
+        val keysArr = JSONArray()
+        for (k in ssh.getAvailableKeys()) keysArr.put(k.name)
+
+        val sessionsArr = JSONArray()
+        for (s in ssh.getAllSessions()) {
+            val target = if (s.host.isNotBlank()) "${s.username.ifBlank { "?" }}@${s.host}:${s.port}" else "—"
+            sessionsArr.put(
+                JSONObject()
+                    .put("sessionId", s.id)
+                    .put("connected", s.connected && (s.session?.isConnected == true))
+                    .put("connecting", s.connecting)
+                    .put("target", target)
+                    .put("lastError", s.lastError ?: "")
+            )
+        }
+
+        val logsArr = JSONArray()
+        for (l in store.getLogs(50)) {
+            logsArr.put(
+                JSONObject()
+                    .put("ts", l.ts)
+                    .put("level", l.level)
+                    .put("source", l.source)
+                    .put("message", l.message)
+            )
+        }
+
+        val targetStr = if (session.host.isNotBlank()) "${session.username.ifBlank { "?" }}@${session.host}:${session.port}" else "—"
+        val diag = JSONObject()
+            .put("generatedAt", nowIso())
+            .put(
+                "app",
+                JSONObject()
+                    .put("version", APP_VERSION)
+                    .put("runtimeMode", "android-webview")
+                    .put("dataDir", store.dataDir.absolutePath)
+                    .put("port", localPort)
+                    .put("uptimeSec", ((System.currentTimeMillis() - startTimeMs) / 1000L).toInt())
+                    .put("usedMemMb", usedMemMb)
+                    .put("maxMemMb", maxMemMb)
+            )
+            .put(
+                "system",
+                JSONObject()
+                    .put("platform", "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+                    .put("device", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+                    .put("abi", Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64")
+                    .put("timezone", TimeZone.getDefault().id)
+                    .put("availableKeys", keysArr)
+            )
+            .put("network", JSONObject().put("github", ghJson))
+            .put(
+                "ssh",
+                JSONObject()
+                    .put("currentSessionId", sessionId)
+                    .put("connected", session.connected && (session.session?.isConnected == true))
+                    .put("target", targetStr)
+                    .put("lastError", session.lastError ?: "")
+                    .put("ping", pingJson)
+                    .put("staticInfo", session.staticInfo ?: JSONObject.NULL)
+                    .put("sessions", sessionsArr)
+            )
+            .put(
+                "counts",
+                JSONObject()
+                    .put("savedServers", serversData.optJSONArray("items")?.length() ?: 0)
+                    .put("savedPasswords", passwordsData.length())
+            )
+            .put("logs", logsArr)
+
+        return okJson(JSONObject().put("diagnostics", diag))
+    }
+
+    // --- Telemetry ---
+    private fun parseProcStatCpu(line: String?): Pair<Long, Long>? {
+        val parts = (line ?: "").trim().split(Regex("\\s+")).drop(1).mapNotNull { it.toLongOrNull() }
+        if (parts.size < 4) return null
+        val total = parts.sum()
+        val idle = parts[3] + (parts.getOrNull(4) ?: 0L)
+        return total to idle
+    }
+
+    private fun handleTelemetry(req: HttpRequest): HttpResponse {
+        val sessionId = getSessionId(req)
+        val session = ssh.getSession(sessionId)
+        val needStatic = session.staticInfo == null
+        val needInitialCpuSample = !session.hasPrevCpu
+
+        val scriptParts = ArrayList<String>()
+        if (needStatic) {
+            scriptParts.add("echo \"HOSTNAME=$(hostname)\"")
+            scriptParts.add("echo \"OS=$(. /etc/os-release 2>/dev/null && echo \"\$PRETTY_NAME\" || uname -s)\"")
+            scriptParts.add("echo \"KERNEL=$(uname -r)\"")
+            scriptParts.add("echo \"CORES=$(nproc 2>/dev/null || echo 1)\"")
+            scriptParts.add("echo \"DOCKER_VER=$(docker --version 2>/dev/null || echo none)\"")
+        }
+        scriptParts.add("echo \"UPTIME=$(uptime -p 2>/dev/null || uptime)\"")
+        scriptParts.add("echo \"LOAD=$(cat /proc/loadavg 2>/dev/null | awk '{print $1\" \"$2\" \"$3}')\"")
+        scriptParts.add("echo \"CPU_STAT=$(head -n1 /proc/stat 2>/dev/null)\"")
+        if (needInitialCpuSample) {
+            scriptParts.add("sleep 0.1; echo \"CPU_STAT2=$(head -n1 /proc/stat 2>/dev/null)\"")
+        }
+        scriptParts.add("echo \"MEM=$(free -m 2>/dev/null | awk '/Mem:/ {print $3\" \"$2}')\"")
+        scriptParts.add("echo \"DISK=$(df -BG / 2>/dev/null | awk 'NR==2 {gsub(\"G\",\"\"); print $3\" \"$2\" \"$5}')\"")
+        scriptParts.add("echo \"NET=$(awk '/:/ && $1 !~ /lo:/ {rx+=$2; tx+=$10} END {print rx\" \"tx}' /proc/net/dev 2>/dev/null)\"")
+        scriptParts.add("if command -v nvidia-smi >/dev/null 2>&1; then echo \"GPU_NVIDIA=$(nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits 2>/dev/null | head -n1)\"; fi")
+        scriptParts.add("if [ -r /sys/class/drm/card0/device/gpu_busy_percent ]; then echo \"GPU_AMD_UTIL=$(cat /sys/class/drm/card0/device/gpu_busy_percent 2>/dev/null)\"; fi")
+        scriptParts.add("if [ -r /sys/class/drm/card0/device/mem_info_vram_used ]; then echo \"GPU_AMD_VRAM=$(cat /sys/class/drm/card0/device/mem_info_vram_used 2>/dev/null) $(cat /sys/class/drm/card0/device/mem_info_vram_total 2>/dev/null)\"; fi")
+        scriptParts.add("echo \"GPU_AMD_TEMP=$(cat /sys/class/drm/card0/device/hwmon/hwmon*/temp1_input 2>/dev/null | head -n1)\"")
+        scriptParts.add("echo \"CPU_TEMP=$(for h in /sys/class/hwmon/hwmon*; do n=$(cat \"\$h/name\" 2>/dev/null); case \"\$n\" in coretemp|k10temp|zenpower|cpu_thermal|acpitz) cat \"\$h\"/temp1_input 2>/dev/null; break;; esac; done; cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null | head -n1)\"")
+
+        val res = ssh.exec(scriptParts.joinToString("; "), 15000, sessionId)
+        val data = HashMap<String, String>()
+        for (line in res.stdout.split('\n')) {
+            val idx = line.indexOf('=')
+            if (idx > 0) {
+                data[line.substring(0, idx).trim()] = line.substring(idx + 1).trim()
+            }
+        }
+
+        if (needStatic) {
+            val dVer = data["DOCKER_VER"] ?: "none"
+            session.staticInfo = JSONObject()
+                .put("hostname", data["HOSTNAME"]?.takeIf { it.isNotBlank() } ?: session.host)
+                .put("os", data["OS"]?.takeIf { it.isNotBlank() } ?: "Linux")
+                .put("kernel", data["KERNEL"] ?: "")
+                .put("cores", data["CORES"]?.toIntOrNull() ?: 1)
+                .put("dockerAvailable", dVer != "none" && dVer.isNotBlank())
+                .put("dockerVersion", dVer)
+        }
+
+        var cpuPercent = 0
+        val stat1 = parseProcStatCpu(data["CPU_STAT"])
+        val stat2 = parseProcStatCpu(data["CPU_STAT2"])
+        if (stat1 != null && stat2 != null) {
+            val dt = stat2.first - stat1.first
+            val di = stat2.second - stat1.second
+            cpuPercent = if (dt > 0) (((dt - di) * 100.0) / dt).roundToInt() else 0
+            session.prevCpuTotal = stat2.first
+            session.prevCpuIdle = stat2.second
+            session.hasPrevCpu = true
+        } else if (stat1 != null && session.hasPrevCpu) {
+            val dt = stat1.first - session.prevCpuTotal
+            val di = stat1.second - session.prevCpuIdle
+            cpuPercent = if (dt > 0) (((dt - di) * 100.0) / dt).roundToInt() else 0
+            session.prevCpuTotal = stat1.first
+            session.prevCpuIdle = stat1.second
+        } else if (stat1 != null) {
+            session.prevCpuTotal = stat1.first
+            session.prevCpuIdle = stat1.second
+            session.hasPrevCpu = true
+        }
+
+        val memParts = (data["MEM"] ?: "0 0").split(Regex("\\s+"))
+        val memUsed = memParts.getOrNull(0)?.toIntOrNull() ?: 0
+        val memTotal = memParts.getOrNull(1)?.toIntOrNull() ?: 0
+
+        val diskParts = (data["DISK"] ?: "0 0 0%").split(Regex("\\s+"))
+        val diskUsed = diskParts.getOrNull(0)?.toDoubleOrNull()?.roundToInt() ?: 0
+        val diskTotal = diskParts.getOrNull(1)?.toDoubleOrNull()?.roundToInt() ?: 0
+        val diskPct = diskParts.getOrNull(2)?.replace("%", "")?.toIntOrNull() ?: 0
+
+        val netParts = (data["NET"] ?: "0 0").split(Regex("\\s+"))
+        val netRx = netParts.getOrNull(0)?.toLongOrNull() ?: 0L
+        val netTx = netParts.getOrNull(1)?.toLongOrNull() ?: 0L
+
+        val gpu = JSONObject()
+            .put("available", false)
+            .put("name", "")
+            .put("utilPercent", 0)
+            .put("memUsedMb", 0)
+            .put("memTotalMb", 0)
+            .put("tempC", JSONObject.NULL)
+
+        val nvidiaRaw = data["GPU_NVIDIA"]
+        val amdUtilRaw = data["GPU_AMD_UTIL"]
+        if (!nvidiaRaw.isNullOrBlank()) {
+            val p = nvidiaRaw.split(',').map { it.trim() }
+            gpu.put("available", true)
+                .put("name", p.getOrNull(0)?.ifBlank { "NVIDIA GPU" } ?: "NVIDIA GPU")
+                .put("utilPercent", min(100, max(0, p.getOrNull(1)?.toDoubleOrNull()?.roundToInt() ?: 0)))
+                .put("memUsedMb", p.getOrNull(2)?.toDoubleOrNull()?.roundToInt() ?: 0)
+                .put("memTotalMb", p.getOrNull(3)?.toDoubleOrNull()?.roundToInt() ?: 0)
+            val t = p.getOrNull(4)?.toDoubleOrNull()?.roundToInt()
+            gpu.put("tempC", t ?: JSONObject.NULL)
+        } else if (amdUtilRaw != null) {
+            val vp = (data["GPU_AMD_VRAM"] ?: "0 0").split(Regex("\\s+"))
+            val vUsed = vp.getOrNull(0)?.toLongOrNull() ?: 0L
+            val vTotal = vp.getOrNull(1)?.toLongOrNull() ?: 0L
+            val rawT = data["GPU_AMD_TEMP"]?.toDoubleOrNull() ?: 0.0
+            val tempC = if (rawT > 0) (if (rawT > 1000) (rawT / 1000.0).roundToInt() else rawT.roundToInt()) else null
+            gpu.put("available", true)
+                .put("name", "AMD GPU")
+                .put("utilPercent", min(100, max(0, amdUtilRaw.toDoubleOrNull()?.roundToInt() ?: 0)))
+                .put("memUsedMb", (vUsed / (1024L * 1024L)).toInt())
+                .put("memTotalMb", (vTotal / (1024L * 1024L)).toInt())
+                .put("tempC", tempC ?: JSONObject.NULL)
+        }
+
+        val rawCpuT = data["CPU_TEMP"]?.trim()?.split(Regex("\\s+"))?.firstOrNull()?.toDoubleOrNull() ?: 0.0
+        val cpuTempC = if (rawCpuT > 0) (if (rawCpuT > 1000) (rawCpuT / 1000.0).roundToInt() else rawCpuT.roundToInt()) else null
+        val si = session.staticInfo ?: JSONObject()
+
+        val tele = JSONObject()
+            .put("hostname", si.optString("hostname", session.host))
+            .put("os", si.optString("os", "Linux"))
+            .put("kernel", si.optString("kernel", ""))
+            .put("uptime", (data["UPTIME"] ?: "").replace(Regex("^up\\s+", RegexOption.IGNORE_CASE), ""))
+            .put("load", data["LOAD"] ?: "0.00 0.00 0.00")
+            .put("cores", si.optInt("cores", 1))
+            .put("cpuPercent", min(100, max(0, cpuPercent)))
+            .put("cpuTempC", cpuTempC ?: JSONObject.NULL)
+            .put("memUsedMb", memUsed)
+            .put("memTotalMb", memTotal)
+            .put("diskUsedGb", diskUsed)
+            .put("diskTotalGb", diskTotal)
+            .put("diskPercent", diskPct)
+            .put("netRxBytes", netRx)
+            .put("netTxBytes", netTx)
+            .put("gpu", gpu)
+            .put("dockerAvailable", si.optBoolean("dockerAvailable", false))
+            .put("dockerVersion", si.optString("dockerVersion", ""))
+
+        return okJson(JSONObject().put("telemetry", tele))
+    }
+
+    // --- Docker ---
+    private fun parseJsonLines(text: String): List<JSONObject> {
+        val list = ArrayList<JSONObject>()
+        for (line in text.split('\n')) {
+            val tr = line.trim()
+            if (tr.isEmpty()) continue
+            try {
+                list.add(JSONObject(tr))
+            } catch (_: Exception) {}
+        }
+        return list
+    }
+
+    private fun handleDockerList(req: HttpRequest): HttpResponse {
+        val sessionId = getSessionId(req)
+        val cmd = listOf(
+            "docker ps -a --no-trunc --format \"{{json .}}\" 2>&1",
+            "echo \"===STATS===\"",
+            "docker stats --no-stream --format \"{{json .}}\" 2>/dev/null || true",
+            "echo \"===IMAGES===\"",
+            "docker images --format \"{{json .}}\" 2>/dev/null || true"
+        ).joinToString("; ")
+
+        val out = ssh.exec(cmd, 20000, sessionId).stdout
+        val psPart = out.substringBefore("===STATS===")
+        val rest = if (out.contains("===STATS===")) out.substringAfter("===STATS===") else ""
+        val statsPart = rest.substringBefore("===IMAGES===")
+        val imagesPart = if (rest.contains("===IMAGES===")) rest.substringAfter("===IMAGES===") else ""
+
+        if (psPart.contains("permission denied") || psPart.contains("Cannot connect to the Docker daemon")) {
+            return okJson(
+                JSONObject()
+                    .put("dockerError", psPart.trim())
+                    .put("containers", JSONArray())
+                    .put("images", JSONArray())
+            )
+        }
+
+        val rawContainers = parseJsonLines(psPart)
+        val rawStats = parseJsonLines(statsPart)
+        val rawImages = parseJsonLines(imagesPart)
+
+        val statsMap = HashMap<String, JSONObject>()
+        for (st in rawStats) {
+            val key = st.optString("Name").ifBlank { st.optString("ID") }
+            if (key.isNotBlank()) statsMap[key] = st
+        }
+
+        val containers = JSONArray()
+        for (c in rawContainers) {
+            val names = c.optString("Names")
+            val cid = c.optString("ID")
+            val st = statsMap[names] ?: statsMap[cid] ?: JSONObject()
+            val labels = HashMap<String, String>()
+            val rawLabels = c.optString("Labels")
+            if (rawLabels.isNotBlank()) {
+                for (pair in rawLabels.split(',')) {
+                    val eq = pair.indexOf('=')
+                    if (eq > 0) labels[pair.substring(0, eq).trim()] = pair.substring(eq + 1).trim()
+                }
+            }
+            containers.put(
+                JSONObject()
+                    .put("id", cid)
+                    .put("shortId", cid.take(12))
+                    .put("name", names)
+                    .put("image", c.optString("Image"))
+                    .put("state", c.optString("State").lowercase(Locale.US))
+                    .put("status", c.optString("Status"))
+                    .put("ports", c.optString("Ports"))
+                    .put("created", c.optString("CreatedAt").ifBlank { c.optString("RunningFor") })
+                    .put("composeProject", labels["com.docker.compose.project"] ?: "")
+                    .put("composeService", labels["com.docker.compose.service"] ?: "")
+                    .put("composeWorkDir", labels["com.docker.compose.project.working_dir"] ?: "")
+                    .put("composeConfig", labels["com.docker.compose.project.config_files"] ?: "")
+                    .put("cpu", st.optString("CPUPerc").ifBlank { "—" })
+                    .put("mem", st.optString("MemUsage").ifBlank { "—" })
+                    .put("memPerc", st.optString("MemPerc").ifBlank { "—" })
+                    .put("netIO", st.optString("NetIO").ifBlank { "—" })
+            )
+        }
+
+        val images = JSONArray()
+        for (img in rawImages) {
+            images.put(
+                JSONObject()
+                    .put("id", img.optString("ID"))
+                    .put("repository", img.optString("Repository"))
+                    .put("tag", img.optString("Tag"))
+                    .put("size", img.optString("Size"))
+                    .put("created", img.optString("CreatedSince"))
+            )
+        }
+
+        return okJson(JSONObject().put("containers", containers).put("images", images))
+    }
+
+    private fun handleDockerAction(req: HttpRequest, rawId: String, action: String): HttpResponse {
+        val id = rawId.replace(Regex("[^a-zA-Z0-9_.-]"), "")
+        val allowed = setOf("start", "stop", "restart", "pause", "unpause", "rm")
+        if (!allowed.contains(action)) return errJson(400, "Недопустимое действие")
+        val cmd = if (action == "rm") "docker rm -f $id" else "docker $action $id"
+        val res = ssh.exec(cmd, 30000, getSessionId(req))
+        if (res.code != 0) return errJson(400, res.stderr.ifBlank { res.stdout.ifBlank { "Docker error" } })
+        return okJson(JSONObject().put("output", res.stdout.trim()))
+    }
+
+    private fun handleDockerLogs(req: HttpRequest, rawId: String): HttpResponse {
+        val id = rawId.replace(Regex("[^a-zA-Z0-9_.-]"), "")
+        val tail = (req.query["tail"]?.toIntOrNull() ?: 200).coerceIn(20, 1000)
+        val res = ssh.exec("docker logs --tail $tail --timestamps $id 2>&1", 15000, getSessionId(req))
+        return okJson(JSONObject().put("logs", res.stdout))
+    }
+
+    private fun handleDockerCompose(req: HttpRequest, action: String): HttpResponse {
+        val allowed = setOf("up", "down", "restart", "pull")
+        if (!allowed.contains(action)) return errJson(400, "Недопустимое действие Compose")
+        val body = parseBody(req)
+        val workDir = body.optString("workDir")
+        val project = body.optString("project")
+        if (workDir.isBlank()) return errJson(400, "Не указана папка проекта Compose")
+        val safeDir = workDir.replace("'", "'\\''")
+        val subCmd = when (action) {
+            "down" -> "docker compose down"
+            "restart" -> "docker compose restart"
+            "pull" -> "docker compose pull && docker compose up -d"
+            else -> "docker compose up -d"
+        }
+        val res = ssh.exec("cd '$safeDir' && $subCmd 2>&1", 120000, getSessionId(req, body))
+        if (res.code != 0) return errJson(400, res.stdout.ifBlank { res.stderr.ifBlank { "Compose $project error" } })
+        return okJson(JSONObject().put("output", res.stdout))
+    }
+
+    private fun handleDockerDf(req: HttpRequest): HttpResponse {
+        val out = ssh.exec("docker system df --format \"{{json .}}\" 2>/dev/null || true", 15000, getSessionId(req)).stdout
+        val arr = JSONArray()
+        for (item in parseJsonLines(out)) arr.put(item)
+        return okJson(JSONObject().put("items", arr))
+    }
+
+    private fun handleDockerPrune(req: HttpRequest): HttpResponse {
+        val res = ssh.exec("docker system prune -f 2>&1", 60000, getSessionId(req))
+        return okJson(JSONObject().put("output", res.stdout))
+    }
+
+    // --- Sites Discovery ---
+    private fun siteObj(
+        name: String,
+        url: String,
+        fallbackUrl: String,
+        port: Int,
+        protocol: String,
+        source: String,
+        target: String,
+        ssl: Boolean
+    ): JSONObject = JSONObject()
+        .put("name", name)
+        .put("url", url)
+        .put("fallbackUrl", fallbackUrl)
+        .put("port", port)
+        .put("protocol", protocol)
+        .put("source", source)
+        .put("target", target)
+        .put("ssl", ssl)
+
+    private fun parseNginxConfig(rawText: String, hostIp: String): List<JSONObject> {
+        val sites = ArrayList<JSONObject>()
+        val blocks = rawText.split(Regex("server\\s*\\{")).drop(1)
+        for (block in blocks) {
+            val namesMatch = Regex("server_name\\s+([^;]+);").find(block)
+            val listenMatches = Regex("listen\\s+([^;]+);").findAll(block).map { it.groupValues[1].trim() }.toList()
+            val proxyMatch = Regex("proxy_pass\\s+([^;]+);").find(block)
+            val rootMatch = Regex("root\\s+([^;]+);").find(block)
+            val hasSsl = listenMatches.any { it.contains("443") || it.contains("ssl") } || Regex("ssl_certificate\\s+").containsMatchIn(block)
+
+            val names = namesMatch?.groupValues?.get(1)?.trim()?.split(Regex("\\s+"))
+                ?.filter { it.isNotBlank() && it != "_" && it != "localhost" } ?: emptyList()
+
+            var port = 80
+            for (l in listenMatches) {
+                val pm = Regex("(?:^|:)(\\d+)").find(l)
+                if (pm != null) {
+                    port = pm.groupValues[1].toIntOrNull() ?: 80
+                    if (port == 443) break
+                }
+            }
+
+            val domain = names.firstOrNull() ?: hostIp
+            val proto = if (hasSsl || port == 443) "https" else "http"
+            val suffix = if ((proto == "http" && port == 80) || (proto == "https" && port == 443)) "" else ":$port"
+            val target = proxyMatch?.groupValues?.get(1)?.trim()
+                ?: rootMatch?.let { "static: ${it.groupValues[1].trim()}" }
+                ?: "nginx"
+
+            sites.add(
+                siteObj(
+                    name = if (names.isNotEmpty()) names.joinToString(", ") else "Nginx :$port",
+                    url = "$proto://$domain$suffix",
+                    fallbackUrl = "$proto://$hostIp$suffix",
+                    port = port,
+                    protocol = proto,
+                    source = "nginx",
+                    target = target,
+                    ssl = hasSsl
+                )
+            )
+        }
+        return sites
+    }
+
+    private fun parseCaddyConfig(rawText: String, hostIp: String): List<JSONObject> {
+        val sites = ArrayList<JSONObject>()
+        var current: JSONObject? = null
+        for (rawLine in rawText.split('\n')) {
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#")) continue
+            if (line.endsWith("{") && !line.startsWith("handle") && !line.startsWith("route")) {
+                val addr = line.dropLast(1).trim().split(Regex("\\s+")).firstOrNull() ?: ""
+                if (addr.isNotEmpty() && !addr.startsWith(":")) {
+                    val isHttp = addr.startsWith("http://")
+                    val clean = addr.replace(Regex("^https?://"), "")
+                    val proto = if (isHttp) "http" else "https"
+                    current = siteObj(
+                        name = clean,
+                        url = if (addr.startsWith("http")) addr else "https://$clean",
+                        fallbackUrl = "http://$hostIp",
+                        port = if (isHttp) 80 else 443,
+                        protocol = proto,
+                        source = "caddy",
+                        target = "caddy",
+                        ssl = !isHttp
+                    )
+                    sites.add(current)
+                } else if (addr.startsWith(":")) {
+                    val port = addr.drop(1).toIntOrNull() ?: 80
+                    current = siteObj(
+                        name = "Caddy :$port",
+                        url = "http://$hostIp:$port",
+                        fallbackUrl = "http://$hostIp:$port",
+                        port = port,
+                        protocol = "http",
+                        source = "caddy",
+                        target = "caddy",
+                        ssl = false
+                    )
+                    sites.add(current)
+                }
+            } else if (current != null && line.startsWith("reverse_proxy")) {
+                current.put("target", line.removePrefix("reverse_proxy").trim())
+            } else if (line == "}") {
+                current = null
+            }
+        }
+        return sites
+    }
+
+    private fun detectPortProtocols(ports: List<Int>, sessionId: String): Map<Int, Pair<String, Int>> {
+        val clean = ports.filter { it in 1..65535 }.distinct().take(30)
+        if (clean.isEmpty()) return emptyMap()
+
+        val cmd = clean.joinToString(" ") { p ->
+            "(https_code=$(curl -sk -o /dev/null -w \"%{http_code}\" --max-time 1 https://127.0.0.1:$p/ 2>/dev/null || echo 000); " +
+                "if [ \"\$https_code\" != \"000\" ]; then echo \"$p=https:\$https_code\"; " +
+                "else http_code=$(curl -s -o /dev/null -w \"%{http_code}\" --max-time 1 http://127.0.0.1:$p/ 2>/dev/null || echo 000); echo \"$p=http:\$http_code\"; fi) &"
+        } + " wait"
+
+        val stdout = ssh.exec(cmd, 10000, sessionId).stdout
+        val map = HashMap<Int, Pair<String, Int>>()
+        val re = Regex("^(\\d+)=(https?):(\\d+)$")
+        for (line in stdout.split('\n')) {
+            val m = re.matchEntire(line.trim()) ?: continue
+            val port = m.groupValues[1].toIntOrNull() ?: continue
+            val proto = m.groupValues[2]
+            val code = m.groupValues[3].toIntOrNull() ?: 0
+            map[port] = proto to code
+        }
+        return map
+    }
+
+    private fun handleSites(req: HttpRequest): HttpResponse {
+        val sessionId = getSessionId(req)
+        val hostIp = ssh.getSession(sessionId).host
+        val probeCmd = listOf(
+            "echo \"===NGINX===\"",
+            "cat /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf 2>/dev/null || true",
+            "echo \"===CADDY===\"",
+            "cat /etc/caddy/Caddyfile 2>/dev/null || true",
+            "echo \"===DOCKER===\"",
+            "docker ps --format \"{{json .}}\" 2>/dev/null || true",
+            "echo \"===PORTS===\"",
+            "ss -tlnp 2>/dev/null || netstat -tlnp 2>/dev/null || true"
+        ).joinToString("; ")
+
+        val stdout = ssh.exec(probeCmd, 15000, sessionId).stdout
+        val afterNginx = if (stdout.contains("===NGINX===")) stdout.substringAfter("===NGINX===") else ""
+        val nginxRaw = afterNginx.substringBefore("===CADDY===")
+        val afterCaddy = if (afterNginx.contains("===CADDY===")) afterNginx.substringAfter("===CADDY===") else ""
+        val caddyRaw = afterCaddy.substringBefore("===DOCKER===")
+        val afterDocker = if (afterCaddy.contains("===DOCKER===")) afterCaddy.substringAfter("===DOCKER===") else ""
+        val dockerRaw = afterDocker.substringBefore("===PORTS===")
+        val portsRaw = if (afterDocker.contains("===PORTS===")) afterDocker.substringAfter("===PORTS===") else ""
+
+        val nginxSites = parseNginxConfig(nginxRaw, hostIp)
+        val caddySites = parseCaddyConfig(caddyRaw, hostIp)
+
+        val dockerSites = ArrayList<JSONObject>()
+        val seenDocker = HashSet<String>()
+        val ignoredDockerPorts = setOf(22, 53, 3306, 5432, 6379, 27017)
+        for (c in parseJsonLines(dockerRaw)) {
+            if (!c.optString("State").equals("running", ignoreCase = true)) continue
+            val cName = c.optString("Names")
+            val rawLabels = c.optString("Labels")
+            if (rawLabels.isNotBlank()) {
+                for (pair in rawLabels.split(',')) {
+                    val eq = pair.indexOf('=')
+                    if (eq <= 0) continue
+                    val k = pair.substring(0, eq).trim()
+                    val v = pair.substring(eq + 1).trim()
+                    if (k.contains("traefik.http.routers") && k.endsWith(".rule")) {
+                        for (hm in Regex("Host\\(`([^`]+)`\\)").findAll(v)) {
+                            val h = hm.groupValues[1]
+                            if (seenDocker.add("traefik:$h")) {
+                                dockerSites.add(
+                                    siteObj(h, "https://$h", "http://$h", 443, "https", "traefik", "container:$cName", true)
+                                        .put("containerName", cName)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            val portsStr = c.optString("Ports")
+            for (pm in Regex("(?:0\\.0\\.0\\.0|:::|\\[::]):(\\d+)->(\\d+)/tcp").findAll(portsStr)) {
+                val hp = pm.groupValues[1].toIntOrNull() ?: continue
+                if (ignoredDockerPorts.contains(hp)) continue
+                if (seenDocker.add("port:$hp")) {
+                    val proto = if (hp == 443 || hp == 8443 || hp == 9443) "https" else "http"
+                    dockerSites.add(
+                        siteObj(cName, "$proto://$hostIp:$hp", "$proto://$hostIp:$hp", hp, proto, "docker", "$cName (→ :${pm.groupValues[2]})", proto == "https")
+                            .put("containerName", cName)
+                    )
+                }
+            }
+        }
+
+        val knownPorts = HashSet<Int>()
+        for (s in nginxSites) knownPorts.add(s.optInt("port"))
+        for (s in caddySites) knownPorts.add(s.optInt("port"))
+        for (s in dockerSites) knownPorts.add(s.optInt("port"))
+        val ignoredSysPorts = setOf(22, 25, 53, 111, 3306, 5432, 6379, 27017, 5355)
+
+        val portSites = ArrayList<JSONObject>()
+        for (line in portsRaw.split('\n')) {
+            val m = Regex("(?:0\\.0\\.0\\.0|\\*|\\[::]|:::):(\\d+)\\s").find(line) ?: continue
+            val port = m.groupValues[1].toIntOrNull() ?: continue
+            if (knownPorts.contains(port) || ignoredSysPorts.contains(port)) continue
+            knownPorts.add(port)
+            val proc = Regex("users:\\(\\(\"([^\"]+)\"").find(line)?.groupValues?.get(1) ?: "Service :$port"
+            val proto = if (port == 443 || port == 8443 || port == 9443) "https" else "http"
+            portSites.add(siteObj(proc, "$proto://$hostIp:$port", "$proto://$hostIp:$port", port, proto, "port", "process: $proc", proto == "https"))
+        }
+
+        val allSites = ArrayList<JSONObject>()
+        val seenUrls = HashSet<String>()
+        for (s in nginxSites + caddySites + dockerSites + portSites) {
+            val key = "${s.optString("url")}|${s.optInt("port")}"
+            if (seenUrls.add(key)) allSites.add(s)
+        }
+
+        val protoMap = detectPortProtocols(allSites.map { it.optInt("port") }, sessionId)
+        val arr = JSONArray()
+        for (s in allSites) {
+            val probed = protoMap[s.optInt("port")]
+            if (probed != null && probed.second > 0) {
+                s.put("protocol", probed.first)
+                s.put("ssl", probed.first == "https")
+                s.put("httpCode", probed.second)
+                s.put("url", s.optString("url").replace(Regex("^https?://"), "${probed.first}://"))
+            }
+            arr.put(s)
+        }
+        return okJson(JSONObject().put("sites", arr))
+    }
+
+    private fun handleSitesCheck(req: HttpRequest): HttpResponse {
+        val body = parseBody(req)
+        val arr = body.optJSONArray("ports") ?: JSONArray()
+        val ports = (0 until arr.length()).mapNotNull { arr.optInt(it).takeIf { p -> p > 0 } }
+        val protoMap = detectPortProtocols(ports, getSessionId(req, body))
+        val results = JSONObject()
+        val details = JSONObject()
+        for ((p, info) in protoMap) {
+            results.put(p.toString(), info.second)
+            details.put(p.toString(), JSONObject().put("protocol", info.first).put("code", info.second))
+        }
+        return okJson(JSONObject().put("results", results).put("details", details))
+    }
+
+    // --- Passwords Vault ---
+    private fun handlePasswordsList(): HttpResponse = okJson(JSONObject().put("items", store.readPasswords()))
+
+    private fun handlePasswordsCreate(req: HttpRequest): HttpResponse {
+        val body = parseBody(req)
+        val siteName = body.optString("siteName").trim()
+        val username = body.optString("username").trim()
+        val password = body.optString("password")
+        if (siteName.isEmpty() || username.isEmpty() || password.isEmpty()) {
+            return errJson(400, "Укажите сайт, логин и пароль")
+        }
+        val entry = JSONObject()
+            .put("id", newId())
+            .put("siteName", siteName)
+            .put("siteUrl", body.optString("siteUrl").trim())
+            .put("username", username)
+            .put("password", password)
+            .put("note", body.optString("note").trim())
+            .put("updatedAt", nowIso())
+
+        val old = store.readPasswords()
+        val updated = JSONArray().apply {
+            put(entry)
+            for (i in 0 until old.length()) put(old.get(i))
+        }
+        store.writePasswords(updated)
+        return okJson(JSONObject().put("item", entry))
+    }
+
+    private fun handlePasswordsUpdate(req: HttpRequest, id: String): HttpResponse {
+        val body = parseBody(req)
+        val items = store.readPasswords()
+        for (i in 0 until items.length()) {
+            val obj = items.optJSONObject(i) ?: continue
+            if (obj.optString("id") == id) {
+                if (body.has("siteName")) obj.put("siteName", body.optString("siteName").trim())
+                if (body.has("siteUrl")) obj.put("siteUrl", body.optString("siteUrl").trim())
+                if (body.has("username")) obj.put("username", body.optString("username").trim())
+                if (body.has("password")) obj.put("password", body.optString("password"))
+                if (body.has("note")) obj.put("note", body.optString("note").trim())
+                obj.put("updatedAt", nowIso())
+                store.writePasswords(items)
+                return okJson(JSONObject().put("item", obj))
+            }
+        }
+        return errJson(404, "Запись не найдена")
+    }
+
+    private fun handlePasswordsDelete(id: String): HttpResponse {
+        val old = store.readPasswords()
+        val next = JSONArray()
+        for (i in 0 until old.length()) {
+            val obj = old.optJSONObject(i) ?: continue
+            if (obj.optString("id") != id) next.put(obj)
+        }
+        store.writePasswords(next)
+        return okJson(JSONObject())
+    }
+
+    private fun handlePasswordsImport(req: HttpRequest): HttpResponse {
+        val body = parseBody(req)
+        val incoming = body.optJSONArray("items") ?: JSONArray()
+        if (incoming.length() == 0) return errJson(400, "Файл не содержит записей паролей")
+
+        val existing = store.readPasswords()
+        val seen = HashSet<String>()
+        for (i in 0 until existing.length()) {
+            val o = existing.optJSONObject(i) ?: continue
+            seen.add("${o.optString("siteName")}|${o.optString("username")}")
+        }
+        var added = 0
+        for (i in 0 until incoming.length()) {
+            val raw = incoming.optJSONObject(i) ?: continue
+            val sn = raw.optString("siteName").trim()
+            val un = raw.optString("username").trim()
+            val pw = raw.optString("password")
+            if (sn.isEmpty() || un.isEmpty() || pw.isEmpty()) continue
+            val key = "$sn|$un"
+            if (!seen.add(key)) continue
+            existing.put(
+                JSONObject()
+                    .put("id", newId())
+                    .put("siteName", sn)
+                    .put("siteUrl", raw.optString("siteUrl").trim())
+                    .put("username", un)
+                    .put("password", pw)
+                    .put("note", raw.optString("note").trim())
+                    .put("updatedAt", raw.optString("updatedAt").ifBlank { nowIso() })
+            )
+            added++
+        }
+        store.writePasswords(existing)
+        return okJson(JSONObject().put("added", added).put("total", existing.length()).put("items", existing))
+    }
+
+    // --- Saved Servers ---
+    private fun handleServersList(): HttpResponse {
+        val data = store.readServers()
+        return okJson(
+            JSONObject()
+                .put("activeId", if (data.isNull("activeId")) JSONObject.NULL else data.opt("activeId"))
+                .put("items", data.optJSONArray("items") ?: JSONArray())
+        )
+    }
+
+    private fun handleServersSave(req: HttpRequest): HttpResponse {
+        val body = parseBody(req)
+        val host = body.optString("host").trim()
+        val username = body.optString("username").trim()
+        if (host.isEmpty() || username.isEmpty()) return errJson(400, "Укажите хост/IP и пользователя")
+        val port = body.optInt("port", 22).let { if (it > 0) it else 22 }
+        val name = body.optString("name").trim().ifEmpty { "$username@$host" }
+        val password = body.optString("password", "")
+        val id = body.optString("id").trim()
+        val setActive = if (body.has("setActive")) body.optBoolean("setActive", true) else true
+
+        val data = store.readServers()
+        val items = data.optJSONArray("items") ?: JSONArray()
+        var found: JSONObject? = null
+        for (i in 0 until items.length()) {
+            val s = items.optJSONObject(i) ?: continue
+            if (id.isNotEmpty() && s.optString("id") == id) {
+                found = s
+                break
+            }
+            if (id.isEmpty() && s.optString("host") == host && s.optInt("port") == port && s.optString("username") == username) {
+                found = s
+                break
+            }
+        }
+
+        val item = if (found != null) {
+            found.put("name", name)
+                .put("host", host)
+                .put("port", port)
+                .put("username", username)
+                .put("updatedAt", nowIso())
+            if (password.isNotEmpty()) found.put("password", password)
+            found
+        } else {
+            val created = JSONObject()
+                .put("id", newId())
+                .put("name", name)
+                .put("host", host)
+                .put("port", port)
+                .put("username", username)
+                .put("password", password)
+                .put("updatedAt", nowIso())
+            val next = JSONArray().apply {
+                put(created)
+                for (i in 0 until items.length()) put(items.get(i))
+            }
+            data.put("items", next)
+            created
+        }
+
+        if (setActive) data.put("activeId", item.optString("id"))
+        store.writeServers(data)
+        return okJson(
+            JSONObject()
+                .put("item", item)
+                .put("activeId", data.opt("activeId"))
+                .put("items", data.optJSONArray("items"))
+        )
+    }
+
+    private fun handleServersDelete(id: String): HttpResponse {
+        val data = store.readServers()
+        val items = data.optJSONArray("items") ?: JSONArray()
+        val next = JSONArray()
+        for (i in 0 until items.length()) {
+            val s = items.optJSONObject(i) ?: continue
+            if (s.optString("id") != id) next.put(s)
+        }
+        data.put("items", next)
+        if (data.optString("activeId") == id) {
+            val firstId = next.optJSONObject(0)?.optString("id")
+            data.put("activeId", firstId ?: JSONObject.NULL)
+        }
+        store.writeServers(data)
+        return okJson(JSONObject().put("activeId", data.opt("activeId")).put("items", next))
+    }
+
+    private fun handleServersImport(req: HttpRequest): HttpResponse {
+        val body = parseBody(req)
+        val incoming = body.optJSONArray("items") ?: JSONArray()
+        if (incoming.length() == 0) return errJson(400, "Файл не содержит серверов")
+
+        val data = store.readServers()
+        val items = data.optJSONArray("items") ?: JSONArray()
+        val seen = HashSet<String>()
+        for (i in 0 until items.length()) {
+            val s = items.optJSONObject(i) ?: continue
+            seen.add("${s.optString("host")}|${s.optInt("port", 22)}|${s.optString("username")}")
+        }
+        var added = 0
+        for (i in 0 until incoming.length()) {
+            val raw = incoming.optJSONObject(i) ?: continue
+            val h = raw.optString("host").trim()
+            val u = raw.optString("username").trim()
+            if (h.isEmpty() || u.isEmpty()) continue
+            val p = raw.optInt("port", 22).let { if (it > 0) it else 22 }
+            if (!seen.add("$h|$p|$u")) continue
+            items.put(
+                JSONObject()
+                    .put("id", newId())
+                    .put("name", raw.optString("name").trim().ifEmpty { "$u@$h" })
+                    .put("host", h)
+                    .put("port", p)
+                    .put("username", u)
+                    .put("password", raw.optString("password", ""))
+                    .put("updatedAt", raw.optString("updatedAt").ifBlank { nowIso() })
+            )
+            added++
+        }
+        data.put("items", items)
+        if (data.isNull("activeId") && items.length() > 0) {
+            data.put("activeId", items.getJSONObject(0).optString("id"))
+        }
+        store.writeServers(data)
+        return okJson(
+            JSONObject()
+                .put("added", added)
+                .put("total", items.length())
+                .put("activeId", data.opt("activeId"))
+                .put("items", items)
+        )
+    }
+
+    private fun handleSettingsSave(req: HttpRequest): HttpResponse {
+        val body = parseBody(req)
+        val current = store.readSettings()
+        val keys = body.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            current.put(k, body.get(k))
+        }
+        store.writeSettings(current)
+        return okJson(JSONObject().put("settings", current))
+    }
+
+    // --- SFTP File Manager ---
+    private fun handleSftpList(req: HttpRequest): HttpResponse {
+        val sessionId = getSessionId(req)
+        var targetPath = req.query["path"]?.trim() ?: ""
+        if (targetPath.isEmpty()) {
+            val homeOut = ssh.exec("echo \"\$HOME\"", 10000, sessionId).stdout.trim()
+            targetPath = homeOut.ifEmpty { "/" }
+        }
+        val finalPath = targetPath
+        val items = ssh.withSftp(sessionId) { sftp ->
+            @Suppress("UNCHECKED_CAST")
+            val entries = sftp.ls(finalPath) as Vector<ChannelSftp.LsEntry>
+            val list = ArrayList<JSONObject>()
+            for (e in entries) {
+                if (e.filename == "." || e.filename == "..") continue
+                val isDir = e.attrs.isDir
+                list.add(
+                    JSONObject()
+                        .put("name", e.filename)
+                        .put("type", if (isDir) "dir" else "file")
+                        .put("size", e.attrs.size)
+                        .put("mtime", e.attrs.mTime)
+                )
+            }
+            list.sortWith(compareBy<JSONObject>({ it.optString("type") != "dir" }, { it.optString("name") }))
+            JSONArray().apply { list.forEach { put(it) } }
+        }
+        return okJson(JSONObject().put("path", finalPath).put("items", items))
+    }
+
+    private fun handleSftpRead(req: HttpRequest): HttpResponse {
+        val filePath = req.query["path"]?.trim() ?: ""
+        if (filePath.isEmpty()) return errJson(400, "Не указан путь")
+        val content = ssh.withSftp(getSessionId(req)) { sftp ->
+            val attrs = sftp.stat(filePath)
+            if (attrs.size > 1024L * 1024L) {
+                throw IllegalArgumentException("Файл больше 1 МБ — используйте скачивание")
+            }
+            sftp.get(filePath).use { it.readBytes().toString(Charsets.UTF_8) }
+        }
+        return okJson(JSONObject().put("path", filePath).put("content", content))
+    }
+
+    private fun handleSftpWrite(req: HttpRequest): HttpResponse {
+        val body = parseBody(req)
+        val filePath = body.optString("path").trim()
+        if (filePath.isEmpty()) return errJson(400, "Не указан путь")
+        val content = body.optString("content", "")
+        ssh.withSftp(getSessionId(req, body)) { sftp ->
+            ByteArrayInputStream(content.toByteArray(Charsets.UTF_8)).use { inp ->
+                sftp.put(inp, filePath)
+            }
+        }
+        return okJson(JSONObject())
+    }
+
+    private fun handleSftpDownload(req: HttpRequest): HttpResponse {
+        val filePath = req.query["path"]?.trim() ?: ""
+        if (filePath.isEmpty()) return errJson(400, "Path required")
+        val bytes = ssh.withSftp(getSessionId(req)) { sftp ->
+            val out = ByteArrayOutputStream()
+            sftp.get(filePath).use { it.copyTo(out) }
+            out.toByteArray()
+        }
+        val filename = filePath.substringAfterLast('/')
+        val encoded = URLEncoder.encode(filename, "UTF-8").replace("+", "%20")
+        return HttpResponse.bytes(
+            200,
+            "application/octet-stream",
+            bytes,
+            mapOf("Content-Disposition" to "attachment; filename=\"$encoded\"")
+        )
+    }
+
+    private fun handleSftpMkdir(req: HttpRequest): HttpResponse {
+        val body = parseBody(req)
+        val dirPath = body.optString("path").trim()
+        if (dirPath.isEmpty()) return errJson(400, "Не указан путь")
+        ssh.withSftp(getSessionId(req, body)) { sftp -> sftp.mkdir(dirPath) }
+        return okJson(JSONObject())
+    }
+
+    private fun handleSftpDelete(req: HttpRequest): HttpResponse {
+        val body = parseBody(req)
+        val targetPath = body.optString("path").trim()
+        val type = body.optString("type")
+        if (targetPath.isEmpty()) return errJson(400, "Не указан путь")
+        ssh.withSftp(getSessionId(req, body)) { sftp ->
+            if (type == "dir") sftp.rmdir(targetPath) else sftp.rm(targetPath)
+        }
+        return okJson(JSONObject())
+    }
+
+    // --- Systemd Services ---
+    private fun handleServicesList(req: HttpRequest): HttpResponse {
+        val cmd = "systemctl list-units --type=service --all --no-pager --no-legend --plain 2>/dev/null | head -n 200"
+        val stdout = ssh.exec(cmd, 15000, getSessionId(req)).stdout
+        val arr = JSONArray()
+        for (line in stdout.split('\n')) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
+            val parts = trimmed.split(Regex("\\s+"))
+            if (parts.size < 4) continue
+            arr.put(
+                JSONObject()
+                    .put("unit", parts[0].removeSuffix(".service"))
+                    .put("load", parts[1])
+                    .put("active", parts[2])
+                    .put("sub", parts[3])
+                    .put("description", parts.drop(4).joinToString(" "))
+            )
+        }
+        return okJson(JSONObject().put("services", arr))
+    }
+
+    private fun handleServiceAction(req: HttpRequest, rawName: String, action: String): HttpResponse {
+        val name = rawName.replace(Regex("[^a-zA-Z0-9_@.-]"), "")
+        val allowed = setOf("start", "stop", "restart")
+        if (!allowed.contains(action)) return errJson(400, "Недопустимое действие")
+        val res = ssh.exec(
+            "sudo -n systemctl $action $name.service 2>&1 || systemctl $action $name.service 2>&1",
+            20000,
+            getSessionId(req)
+        )
+        if (res.code != 0) {
+            return errJson(400, res.stdout.ifBlank { res.stderr.ifBlank { "systemctl error (возможно нужен sudo без пароля)" } })
+        }
+        return okJson(JSONObject())
+    }
+}

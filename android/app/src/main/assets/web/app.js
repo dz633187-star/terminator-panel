@@ -1,0 +1,2153 @@
+const state = {
+  connected: false,
+  demoMode: false,
+  host: '',
+  port: 22,
+  username: '',
+  servers: [],
+  activeServerId: null,
+  deviceTabs: [],
+  activeDeviceTabId: null,
+  deviceTabCounter: 0,
+  availableKeys: [],
+  telemetry: null,
+  livePolling: true,
+  pollIntervalMs: 2000,
+  autoConnect: true,
+  theme: 'dark',
+  accentColor: '#F59E0B',
+  telemetryTimer: null,
+  telemetryBusy: false,
+  lastNet: null,
+  history: { cpu: [], ram: [], gpu: [], net: [] },
+  sites: [],
+  siteChecks: {},
+  containers: [],
+  images: [],
+  services: [],
+  servicesFilter: 'all',
+  sftpPath: '/',
+  sftpItems: [],
+  editingFilePath: null,
+  logsWs: null,
+  passwords: [],
+  revealedPasswords: new Set(),
+  sitesSource: 'all',
+  dockerState: 'all',
+  dockerTab: 'containers',
+  currentLogsId: null,
+  termTabs: [],
+  activeTermId: null,
+  termCounter: 0,
+  termModCtrl: false,
+  termModAlt: false,
+  activeView: 'overview',
+  clientErrors: [],
+  lastDiagReportText: '',
+};
+
+const DEMO_DATA = {
+  telemetry: {
+    hostname: 'terminator-srv',
+    os: 'Ubuntu 24.04.1 LTS',
+    kernel: '6.8.0-45-generic',
+    uptime: '14 days, 6 hours',
+    load: '0.42 0.38 0.31',
+    cores: 8,
+    cpuPercent: 18,
+    cpuTempC: 49,
+    memUsedMb: 5420,
+    memTotalMb: 16384,
+    diskUsedGb: 112,
+    diskTotalGb: 476,
+    diskPercent: 24,
+    gpu: { available: true, name: 'NVIDIA RTX 3060', utilPercent: 12, memUsedMb: 1420, memTotalMb: 12288, tempC: 46 },
+    dockerAvailable: true,
+    dockerVersion: 'Docker version 27.3.1',
+  },
+  sites: [
+    { name: 'portainer.local', url: 'https://192.168.1.100:9443', fallbackUrl: 'https://192.168.1.100:9443', port: 9443, protocol: 'https', source: 'docker', target: 'portainer (→ :9443)', ssl: true },
+    { name: 'grafana.home', url: 'http://192.168.1.100:3000', fallbackUrl: 'http://192.168.1.100:3000', port: 3000, protocol: 'http', source: 'nginx', target: 'http://127.0.0.1:3000', ssl: false },
+    { name: 'gitea.home', url: 'http://192.168.1.100:3001', fallbackUrl: 'http://192.168.1.100:3001', port: 3001, protocol: 'http', source: 'docker', target: 'gitea (→ :3000)', ssl: false },
+  ],
+  containers: [
+    { id: 'a1b2c3d4e5f6', shortId: 'a1b2c3d4e5f6', name: 'nginx-proxy', image: 'nginx:1.27-alpine', state: 'running', status: 'Up 14 days', ports: '0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp', composeProject: 'infra', cpu: '0.42%', mem: '28MiB / 16GiB' },
+    { id: 'b2c3d4e5f6a1', shortId: 'b2c3d4e5f6a1', name: 'portainer', image: 'portainer/portainer-ce:latest', state: 'running', status: 'Up 14 days', ports: '0.0.0.0:9443->9443/tcp', composeProject: 'infra', cpu: '1.15%', mem: '64MiB / 16GiB' },
+    { id: 'e5f6a1b2c3d4', shortId: 'e5f6a1b2c3d4', name: 'watchtower', image: 'containrrr/watchtower:latest', state: 'exited', status: 'Exited (0) 2 days ago', ports: '', composeProject: 'infra', cpu: '—', mem: '—' },
+  ],
+  images: [
+    { id: 'sha256:91a8f', repository: 'nginx', tag: '1.27-alpine', size: '43.2MB', created: '3 weeks ago' },
+    { id: 'sha256:44b1c', repository: 'portainer/portainer-ce', tag: 'latest', size: '295MB', created: '1 month ago' },
+  ],
+};
+
+function recordClientError(source, message) {
+  state.clientErrors.push({
+    ts: new Date().toISOString(),
+    source,
+    message: String(message || 'Unknown error').slice(0, 400),
+  });
+  if (state.clientErrors.length > 30) {
+    state.clientErrors.splice(0, state.clientErrors.length - 30);
+  }
+}
+
+window.addEventListener('error', (ev) => {
+  recordClientError('window.error', ev?.message || ev?.error?.message || 'Script error');
+});
+
+window.addEventListener('unhandledrejection', (ev) => {
+  const msg = ev?.reason?.message || String(ev?.reason || 'Unhandled rejection');
+  recordClientError('unhandledrejection', msg);
+});
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => [...document.querySelectorAll(sel)];
+
+function toast(msg, type = 'ok') {
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  el.textContent = msg;
+  $('#toasts').appendChild(el);
+  setTimeout(() => el.remove(), 3200);
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function markDisconnected(reason = '') {
+  const wasConnected = state.connected;
+  state.connected = false;
+  const tab = state.deviceTabs.find((t) => t.id === state.activeDeviceTabId);
+  if (tab) tab.connected = false;
+  stopLivePolling();
+  updateConnectionUI();
+  renderDeviceTabs();
+  if (wasConnected && reason) toast(reason, 'err');
+}
+
+async function api(url, opts = {}) {
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Session-Id': state.activeDeviceTabId || 'default',
+    ...(opts.headers || {}),
+  };
+  const res = await fetch(url, {
+    ...opts,
+    headers,
+  });
+  const data = await res.json();
+  if (!res.ok || data.ok === false) {
+    if (res.status === 401 || data.code === 'NOT_CONNECTED') {
+      markDisconnected(state.connected ? 'SSH-соединение разорвано' : '');
+    }
+    const err = new Error(data.error || `HTTP ${res.status}`);
+    err.code = data.code;
+    throw err;
+  }
+  return data;
+}
+
+window.copyText = (txt) => {
+  const value = String(txt ?? '');
+  if (window.AndroidBridge?.copyToClipboard) {
+    window.AndroidBridge.copyToClipboard(value);
+  } else {
+    navigator.clipboard?.writeText(value);
+  }
+  toast('Скопировано');
+};
+
+function saveFileNativeOrBlob(filename, content, mime = 'application/json') {
+  if (window.AndroidBridge?.saveTextFile) {
+    window.AndroidBridge.saveTextFile(filename, content);
+    return;
+  }
+  const blob = new Blob([content], { type: mime });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+// --- Navigation ---
+const PRIMARY_VIEWS = new Set(['overview', 'sites', 'docker', 'ssh']);
+
+function closeMoreSheet() {
+  $('#moreSheet').classList.add('hidden');
+}
+
+function switchView(viewName) {
+  state.activeView = viewName;
+  closeMoreSheet();
+
+  $$('.bnav-item[data-view]').forEach((btn) => btn.classList.toggle('active', btn.dataset.view === viewName));
+  $('#btnMoreNav').classList.toggle('active', !PRIMARY_VIEWS.has(viewName));
+  $$('.sheet-nav-btn[data-view]').forEach((btn) => btn.classList.toggle('active', btn.dataset.view === viewName));
+
+  $$('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${viewName}`));
+
+  if (viewName === 'ssh') {
+    const devTerms = state.termTabs.filter((t) => t.deviceTabId === state.activeDeviceTabId);
+    if (devTerms.length === 0) {
+      createTerminalTab();
+    } else {
+      setTimeout(() => {
+        const active = state.termTabs.find((t) => t.id === state.activeTermId && t.deviceTabId === state.activeDeviceTabId);
+        if (active) {
+          active.fitAddon.fit();
+          active.term.focus();
+        }
+      }, 60);
+    }
+  }
+  if (viewName === 'files' && state.connected && state.sftpItems.length === 0) {
+    loadSftpDir('');
+  }
+  if (viewName === 'services' && state.connected && state.services.length === 0) {
+    loadServices();
+  }
+}
+
+$$('.bnav-item[data-view]').forEach((btn) => btn.addEventListener('click', () => switchView(btn.dataset.view)));
+$$('.sheet-nav-btn[data-view]').forEach((btn) => btn.addEventListener('click', () => switchView(btn.dataset.view)));
+$$('[data-jump]').forEach((btn) => btn.addEventListener('click', () => switchView(btn.dataset.jump)));
+$('#btnQuickSsh').addEventListener('click', () => switchView('ssh'));
+$('#btnMoreNav').addEventListener('click', () => $('#moreSheet').classList.remove('hidden'));
+$('#btnCloseMoreSheet').addEventListener('click', closeMoreSheet);
+$('#moreSheet').addEventListener('click', (e) => {
+  if (e.target === $('#moreSheet')) closeMoreSheet();
+});
+
+window.handleAndroidBack = () => {
+  if (!$('#connectModal').classList.contains('hidden')) {
+    $('#connectModal').classList.add('hidden');
+    return true;
+  }
+  if (!$('#editorDrawer').classList.contains('hidden')) {
+    $('#editorDrawer').classList.add('hidden');
+    return true;
+  }
+  if (!$('#logsDrawer').classList.contains('hidden')) {
+    stopLogsStream();
+    $('#logsDrawer').classList.add('hidden');
+    return true;
+  }
+  if (!$('#moreSheet').classList.contains('hidden')) {
+    closeMoreSheet();
+    return true;
+  }
+  if (state.activeView !== 'overview') {
+    switchView('overview');
+    return true;
+  }
+  return false;
+};
+
+// --- Connection UI ---
+function updateConnectionUI() {
+  const led = $('#connLed');
+  const txt = $('#connStateText');
+  const label = $('#serverTargetLabel');
+
+  label.textContent = state.host && state.username ? `${state.username}@${state.host}` : 'Подключить SSH';
+
+  led.classList.remove('ok', 'demo');
+  if ($('#setDemoMode')) $('#setDemoMode').checked = state.demoMode;
+  if (state.connected) {
+    led.classList.add('ok');
+    txt.textContent = 'Онлайн';
+    $('#btnDisconnect').style.display = 'inline-flex';
+  } else if (state.demoMode) {
+    led.classList.add('demo');
+    txt.textContent = 'Демо';
+    $('#btnDisconnect').style.display = 'none';
+  } else {
+    txt.textContent = 'Офлайн';
+    $('#btnDisconnect').style.display = 'none';
+  }
+}
+
+async function loadAppSettings() {
+  try {
+    const res = await api('/api/settings');
+    const s = res.settings || {};
+    if (s.theme) state.theme = s.theme;
+    if (s.accentColor) state.accentColor = s.accentColor;
+    if (s.pollIntervalMs) state.pollIntervalMs = Number(s.pollIntervalMs) || 2000;
+    if (typeof s.autoConnect === 'boolean') state.autoConnect = s.autoConnect;
+    applyAppearance();
+  } catch (_) {}
+}
+
+async function saveAppSettings() {
+  try {
+    await api('/api/settings', {
+      method: 'POST',
+      body: JSON.stringify({
+        theme: state.theme,
+        accentColor: state.accentColor,
+        pollIntervalMs: state.pollIntervalMs,
+        autoConnect: state.autoConnect,
+      }),
+    });
+  } catch (_) {}
+}
+
+// --- Saved Servers & Device Tabs ---
+function renderSavedServers() {
+  const modalSel = $('#savedServersSelect');
+  const modalOpts = ['<option value="">+ Новый сервер</option>'];
+  for (const s of state.servers) {
+    modalOpts.push(`<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)} (${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port})</option>`);
+  }
+  modalSel.innerHTML = modalOpts.join('');
+  if (state.activeServerId && state.servers.some((s) => s.id === state.activeServerId)) {
+    modalSel.value = state.activeServerId;
+  }
+  $('#btnDeleteSavedServer').disabled = !modalSel.value;
+  renderDeviceTabs();
+}
+
+function renderDeviceTabs() {
+  const list = $('#deviceTabsList');
+  if (!list) return;
+  list.innerHTML = state.deviceTabs
+    .map((t) => {
+      const isActive = t.id === state.activeDeviceTabId;
+      const isConn = isActive ? state.connected : Boolean(t.connected);
+      return `
+      <div class="device-tab ${isActive ? 'active' : ''}" data-dtab="${escapeHtml(t.id)}">
+        <span class="device-tab-dot ${isConn ? 'ok' : ''}"></span>
+        <span class="device-tab-title">${escapeHtml(t.title)}</span>
+        ${state.deviceTabs.length > 1 ? `<span class="device-tab-close" data-dclose="${escapeHtml(t.id)}">✕</span>` : ''}
+      </div>`;
+    })
+    .join('');
+}
+
+function saveCurrentTabSnapshot() {
+  const cur = state.deviceTabs.find((t) => t.id === state.activeDeviceTabId);
+  if (!cur) return;
+  cur.connected = state.connected;
+  cur.telemetry = state.telemetry;
+  cur.sites = state.sites;
+  cur.siteChecks = state.siteChecks;
+  cur.containers = state.containers;
+  cur.images = state.images;
+  cur.services = state.services;
+  cur.sftpPath = state.sftpPath;
+  cur.sftpItems = state.sftpItems;
+  cur.history = state.history;
+  cur.lastNet = state.lastNet;
+  cur.activeTermId = state.activeTermId;
+}
+
+function syncActiveDeviceTab(srv) {
+  let tab = state.deviceTabs.find((t) => t.id === state.activeDeviceTabId);
+  if (!tab) {
+    tab = { id: `dev-${++state.deviceTabCounter}`, serverId: null, title: 'Новая вкладка', host: '', port: 22, username: '', password: '', connected: false };
+    state.deviceTabs.push(tab);
+    state.activeDeviceTabId = tab.id;
+  }
+  if (srv) {
+    tab.serverId = srv.id || tab.serverId;
+    tab.host = srv.host || '';
+    tab.port = srv.port || 22;
+    tab.username = srv.username || '';
+    tab.password = srv.password !== undefined ? srv.password : tab.password;
+    tab.title = srv.name || (tab.host ? `${tab.username}@${tab.host}` : 'Новая вкладка');
+    tab.connected = state.connected;
+  }
+  renderDeviceTabs();
+}
+
+async function switchDeviceTab(tabId) {
+  if (tabId === state.activeDeviceTabId) return;
+  const tab = state.deviceTabs.find((t) => t.id === tabId);
+  if (!tab) return;
+
+  saveCurrentTabSnapshot();
+  stopLivePolling();
+
+  state.activeDeviceTabId = tab.id;
+  state.activeServerId = tab.serverId || null;
+  state.host = tab.host || '';
+  state.port = tab.port || 22;
+  state.username = tab.username || '';
+
+  state.connected = Boolean(tab.connected);
+  state.telemetry = tab.telemetry || null;
+  state.sites = tab.sites || [];
+  state.siteChecks = tab.siteChecks || {};
+  state.containers = tab.containers || [];
+  state.images = tab.images || [];
+  state.services = tab.services || [];
+  state.sftpPath = tab.sftpPath || (tab.username ? `/home/${tab.username}` : '/');
+  state.sftpItems = tab.sftpItems || [];
+  state.history = tab.history || { cpu: [], ram: [], gpu: [], net: [] };
+  state.lastNet = tab.lastNet || null;
+
+  fillServerForm(tab.host ? tab : null);
+  renderSavedServers();
+  updateConnectionUI();
+  renderAll();
+
+  const devTerms = state.termTabs.filter((t) => t.deviceTabId === tab.id);
+  if (devTerms.length > 0) {
+    const targetTerm = devTerms.find((t) => t.id === tab.activeTermId) || devTerms[0];
+    activateTerminalTab(targetTerm.id);
+  } else {
+    state.activeTermId = null;
+    renderTermTabs();
+    state.termTabs.forEach((t) => t.pane.classList.remove('active'));
+  }
+
+  if (state.connected) {
+    startLivePolling();
+    return;
+  }
+
+  if (tab.host && tab.username) {
+    toast(`Подключение к ${tab.title}...`);
+    try {
+      const res = await api('/api/connect', {
+        method: 'POST',
+        body: JSON.stringify({
+          host: tab.host,
+          port: tab.port,
+          username: tab.username,
+          password: tab.password || '',
+          useKey: true,
+        }),
+      });
+      state.connected = res.connected;
+      tab.connected = res.connected;
+      state.demoMode = false;
+      updateConnectionUI();
+      renderDeviceTabs();
+      startLivePolling();
+      await refreshAll();
+      toast(`Подключено к ${tab.username}@${tab.host}`);
+    } catch (err) {
+      state.connected = false;
+      tab.connected = false;
+      updateConnectionUI();
+      renderDeviceTabs();
+      toast(`Ошибка: ${err.message}`, 'err');
+    }
+  } else {
+    state.connected = false;
+    updateConnectionUI();
+    renderDeviceTabs();
+  }
+}
+
+function closeDeviceTab(tabId) {
+  if (state.deviceTabs.length <= 1) return;
+  const idx = state.deviceTabs.findIndex((t) => t.id === tabId);
+  if (idx === -1) return;
+
+  const toClose = state.termTabs.filter((t) => t.deviceTabId === tabId);
+  toClose.forEach((t) => closeTerminalTab(t.id));
+  fetch('/api/disconnect', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Session-Id': tabId },
+  }).catch(() => {});
+
+  state.deviceTabs.splice(idx, 1);
+  if (state.activeDeviceTabId === tabId) {
+    const nextTab = state.deviceTabs[Math.max(0, idx - 1)];
+    state.activeDeviceTabId = null;
+    switchDeviceTab(nextTab.id);
+  } else {
+    renderDeviceTabs();
+  }
+}
+
+$('#deviceTabsList').addEventListener('click', (e) => {
+  const closeId = e.target.dataset.dclose;
+  if (closeId) return closeDeviceTab(closeId);
+  const tabEl = e.target.closest('.device-tab');
+  if (tabEl) switchDeviceTab(tabEl.dataset.dtab);
+});
+
+$('#btnAddDeviceTab').addEventListener('click', () => {
+  saveCurrentTabSnapshot();
+  stopLivePolling();
+  const newTab = {
+    id: `dev-${++state.deviceTabCounter}`,
+    serverId: null,
+    title: 'Новая вкладка',
+    host: '',
+    port: 22,
+    username: '',
+    password: '',
+    connected: false,
+  };
+  state.deviceTabs.push(newTab);
+  state.activeDeviceTabId = newTab.id;
+  state.activeServerId = null;
+  state.connected = false;
+  state.host = '';
+  state.port = 22;
+  state.username = '';
+  state.telemetry = null;
+  state.sites = [];
+  state.containers = [];
+  state.images = [];
+  state.services = [];
+  state.history = { cpu: [], ram: [], gpu: [], net: [] };
+  fillServerForm(null);
+  renderSavedServers();
+  updateConnectionUI();
+  renderAll();
+  $('#connectError').classList.add('hidden');
+  $('#connectModal').classList.remove('hidden');
+});
+
+function fillServerForm(srv) {
+  if (!srv) {
+    $('#inpServerName').value = '';
+    $('#inpHost').value = '';
+    $('#inpPort').value = 22;
+    $('#inpUser').value = '';
+    $('#inpPass').value = '';
+    return;
+  }
+  $('#inpServerName').value = srv.name || '';
+  $('#inpHost').value = srv.host || '';
+  $('#inpPort').value = srv.port || 22;
+  $('#inpUser').value = srv.username || '';
+  $('#inpPass').value = srv.password || '';
+}
+
+async function loadSavedServers() {
+  try {
+    const res = await api('/api/servers');
+    state.servers = res.items || [];
+    state.activeServerId = res.activeId || state.servers[0]?.id || null;
+    if (state.deviceTabs.length === 0) {
+      if (state.servers.length > 0) {
+        state.deviceTabs = state.servers.map((s) => ({
+          id: `dev-${++state.deviceTabCounter}`,
+          serverId: s.id,
+          title: s.name || `${s.username}@${s.host}`,
+          host: s.host,
+          port: s.port,
+          username: s.username,
+          password: s.password || '',
+        }));
+        const activeTab = state.deviceTabs.find((t) => t.serverId === state.activeServerId) || state.deviceTabs[0];
+        state.activeDeviceTabId = activeTab.id;
+      } else {
+        state.deviceTabs = [
+          { id: `dev-${++state.deviceTabCounter}`, serverId: null, title: 'Новая вкладка', host: '', port: 22, username: '', password: '' },
+        ];
+        state.activeDeviceTabId = state.deviceTabs[0].id;
+      }
+    }
+    renderSavedServers();
+    const active = state.servers.find((s) => s.id === state.activeServerId);
+    if (active) {
+      state.host = active.host;
+      state.port = active.port;
+      state.username = active.username;
+      fillServerForm(active);
+    }
+  } catch (_) {}
+}
+
+async function fetchStatus() {
+  try {
+    await loadAppSettings();
+    await loadSavedServers();
+    const data = await api('/api/status');
+    state.connected = data.connected;
+    if (data.connected) {
+      if (data.host) state.host = data.host;
+      if (data.port) state.port = data.port;
+      if (data.username) state.username = data.username;
+    }
+    state.availableKeys = data.availableKeys || [];
+    if (!state.servers.length) {
+      $('#inpHost').value = state.host;
+      $('#inpPort').value = state.port;
+      $('#inpUser').value = state.username;
+    }
+    $('#keyHint').textContent =
+      state.availableKeys.length > 0
+        ? `Найдены ключи: ${state.availableKeys.join(', ')}`
+        : 'SSH-ключ не создан — используйте пароль или «Установить ключ»';
+    updateConnectionUI();
+    await fetchPasswords();
+    if (!state.connected && state.autoConnect && state.host && state.username) {
+      const active = state.servers.find((s) => s.id === state.activeServerId);
+      if (state.availableKeys.length > 0 || active?.password) {
+        try {
+          const autoRes = await api('/api/connect', {
+            method: 'POST',
+            body: JSON.stringify({
+              host: state.host,
+              port: state.port,
+              username: state.username,
+              password: active?.password || '',
+              useKey: true,
+            }),
+          });
+          state.connected = autoRes.connected;
+          updateConnectionUI();
+          renderDeviceTabs();
+          if (state.connected) toast(`Автоподключение к ${state.username}@${state.host}`);
+        } catch (_) {}
+      }
+    }
+    if (state.connected) {
+      startLivePolling();
+      await refreshAll();
+    }
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+// --- Live Telemetry ---
+function startLivePolling() {
+  stopLivePolling();
+  updateLiveButton();
+  state.telemetryTimer = setInterval(async () => {
+    if (!state.livePolling) return;
+    if (state.demoMode) {
+      const t = state.telemetry;
+      if (t) {
+        t.cpuPercent = Math.max(4, Math.min(95, t.cpuPercent + Math.round((Math.random() - 0.5) * 6)));
+        if (t.gpu?.available) {
+          t.gpu.utilPercent = Math.max(2, Math.min(95, t.gpu.utilPercent + Math.round((Math.random() - 0.5) * 6)));
+        }
+        renderTelemetry();
+      }
+      return;
+    }
+    if (!state.connected || state.telemetryBusy) return;
+    state.telemetryBusy = true;
+    try {
+      const res = await api('/api/telemetry');
+      state.telemetry = res.telemetry;
+      renderTelemetry();
+    } catch (err) {
+      if (state.connected && err.code !== 'NOT_CONNECTED') {
+        try {
+          const st = await api('/api/status');
+          if (!st.connected) markDisconnected('Соединение с сервером разорвано');
+        } catch (_) {}
+      }
+    } finally {
+      state.telemetryBusy = false;
+    }
+  }, state.pollIntervalMs);
+}
+
+function stopLivePolling() {
+  if (state.telemetryTimer) {
+    clearInterval(state.telemetryTimer);
+    state.telemetryTimer = null;
+  }
+}
+
+function updateLiveButton() {
+  const btn = $('#btnLiveToggle');
+  btn.textContent = state.livePolling ? 'Live' : 'Пауза';
+  btn.classList.toggle('btn-live-on', state.livePolling);
+}
+
+async function refreshAll() {
+  if (state.demoMode) {
+    state.telemetry = JSON.parse(JSON.stringify(DEMO_DATA.telemetry));
+    state.sites = JSON.parse(JSON.stringify(DEMO_DATA.sites));
+    state.containers = JSON.parse(JSON.stringify(DEMO_DATA.containers));
+    state.images = JSON.parse(JSON.stringify(DEMO_DATA.images));
+    renderAll();
+    return;
+  }
+  if (!state.connected) return;
+  try {
+    const [teleRes, sitesRes, dockerRes] = await Promise.all([
+      api('/api/telemetry'),
+      api('/api/sites'),
+      api('/api/docker'),
+    ]);
+    state.telemetry = teleRes.telemetry;
+    state.sites = sitesRes.sites || [];
+    state.containers = dockerRes.containers || [];
+    state.images = dockerRes.images || [];
+    if (dockerRes.dockerError) toast(`Docker: ${dockerRes.dockerError}`, 'err');
+    renderAll();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+function renderAll() {
+  renderTelemetry();
+  renderSites();
+  populateSiteSelect();
+  renderDocker();
+  renderOverviewLists();
+  renderPasswords();
+}
+
+function pushHistory(key, val) {
+  const arr = state.history[key];
+  arr.push(val);
+  if (arr.length > 30) arr.shift();
+}
+
+function drawSparkline(svgId, values, maxVal = 100, color = '#f59e0b') {
+  const svg = $(svgId);
+  if (!svg || values.length < 2) return;
+  const w = 200;
+  const h = 32;
+  const max = Math.max(maxVal, ...values, 1);
+  const pts = values.map((v, i) => {
+    const x = (i / (values.length - 1)) * w;
+    const y = h - 3 - (Math.min(v, max) / max) * (h - 7);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const areaPts = `0,${h} ${pts.join(' ')} ${w},${h}`;
+  svg.innerHTML =
+    `<line x1="0" y1="${h / 2}" x2="${w}" y2="${h / 2}" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3 3" />` +
+    `<polygon fill="${color}" fill-opacity="0.14" points="${areaPts}" />` +
+    `<polyline fill="none" stroke="${color}" stroke-width="1.6" points="${pts.join(' ')}" />`;
+}
+
+function formatRate(bytesPerSec) {
+  if (bytesPerSec >= 1024 * 1024) return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} МБ/с`;
+  return `${Math.round(bytesPerSec / 1024)} КБ/с`;
+}
+
+function updateAlerts() {
+  const alerts = [];
+  if (state.telemetry?.diskPercent >= 90) alerts.push(`Диск заполнен на ${state.telemetry.diskPercent}%`);
+  const exited = state.containers.filter((c) => c.state !== 'running');
+  if (exited.length > 0) alerts.push(`${exited.length} конт. остановлено`);
+  const btn = $('#btnAlertBadge');
+  if (alerts.length > 0 && (state.connected || state.demoMode)) {
+    btn.textContent = `⚠ ${alerts.length}`;
+    btn.title = alerts.join(' · ');
+    btn.classList.remove('hidden');
+  } else {
+    btn.classList.add('hidden');
+  }
+}
+
+function renderTelemetry() {
+  const t = state.telemetry;
+  if (!t) return;
+  const ramPct = t.memTotalMb ? Math.round((t.memUsedMb / t.memTotalMb) * 100) : 0;
+
+  let rxRate = 0;
+  let txRate = 0;
+  const now = Date.now();
+  if (t.netRxBytes !== undefined && state.lastNet) {
+    const dt = Math.max(0.5, (now - state.lastNet.ts) / 1000);
+    rxRate = Math.max(0, (t.netRxBytes - state.lastNet.rx) / dt);
+    txRate = Math.max(0, (t.netTxBytes - state.lastNet.tx) / dt);
+  }
+  if (t.netRxBytes !== undefined) {
+    state.lastNet = { rx: t.netRxBytes, tx: t.netTxBytes, ts: now };
+  }
+
+  pushHistory('cpu', t.cpuPercent);
+  pushHistory('ram', ramPct);
+  pushHistory('gpu', t.gpu?.available ? t.gpu.utilPercent : 0);
+  pushHistory('net', Math.round((rxRate + txRate) / 1024));
+
+  const cpuTempTxt = t.cpuTempC ? ` · ${t.cpuTempC}°C` : '';
+  const gpuTempTxt = t.gpu?.available && t.gpu.tempC !== null ? ` · ${t.gpu.tempC}°C` : '';
+
+  $('#topCpu').textContent = `${t.cpuPercent}%${cpuTempTxt}`;
+  $('#topRam').textContent = `${(t.memUsedMb / 1024).toFixed(1)}/${(t.memTotalMb / 1024).toFixed(0)}G`;
+  $('#topDisk').textContent = `${t.diskPercent}%`;
+  $('#topGpu').textContent = t.gpu?.available ? `${t.gpu.utilPercent}%${gpuTempTxt}` : '—';
+  $('#topNet').textContent = formatRate(rxRate + txRate);
+  $('#ovUptimeLine').textContent = `${t.hostname || state.host} · up ${t.uptime || '—'}`;
+
+  $('#railOs').textContent = t.os || '—';
+  $('#railKernel').textContent = t.kernel || '—';
+  $('#railLoad').textContent = t.load || '—';
+
+  $('#ovCpuVal').textContent = `${t.cpuPercent}%`;
+  $('#ovCpuBar').style.width = `${t.cpuPercent}%`;
+  $('#ovCpuSub').textContent = `${t.cores} ядер · ${t.load}${cpuTempTxt}`;
+  drawSparkline('#sparkCpu', state.history.cpu, 100, '#f59e0b');
+
+  $('#ovRamVal').textContent = `${ramPct}%`;
+  $('#ovRamBar').style.width = `${ramPct}%`;
+  $('#ovRamSub').textContent = `${t.memUsedMb} / ${t.memTotalMb} МБ`;
+  drawSparkline('#sparkRam', state.history.ram, 100, '#38bdf8');
+
+  $('#ovDiskVal').textContent = `${t.diskPercent}%`;
+  $('#ovDiskBar').style.width = `${t.diskPercent}%`;
+  $('#ovDiskSub').textContent = `${t.diskUsedGb} / ${t.diskTotalGb} ГБ`;
+
+  if (t.gpu?.available) {
+    $('#ovGpuVal').textContent = `${t.gpu.utilPercent}%`;
+    $('#ovGpuBar').style.width = `${t.gpu.utilPercent}%`;
+    const vram = t.gpu.memTotalMb ? `${t.gpu.memUsedMb}/${t.gpu.memTotalMb} МБ` : '';
+    const temp = t.gpu.tempC !== null ? ` · ${t.gpu.tempC}°C` : '';
+    $('#ovGpuSub').textContent = `${t.gpu.name}${vram ? ' · ' + vram : ''}${temp}`;
+    drawSparkline('#sparkGpu', state.history.gpu, 100, '#22c55e');
+  } else {
+    $('#ovGpuVal').textContent = '—';
+    $('#ovGpuBar').style.width = '0%';
+    $('#ovGpuSub').textContent = 'GPU не обнаружена';
+  }
+
+  $('#ovNetVal').textContent = formatRate(rxRate + txRate);
+  $('#ovNetSub').textContent = `↓ ${formatRate(rxRate)} · ↑ ${formatRate(txRate)}`;
+  drawSparkline('#sparkNet', state.history.net, 100, '#a78bfa');
+
+  updateAlerts();
+
+  const running = state.containers.filter((c) => c.state === 'running').length;
+  $('#ovSummaryVal').textContent = `${running} / ${state.sites.length}`;
+  $('#ovRunCount').textContent = running;
+  $('#ovSiteCount').textContent = state.sites.length;
+  $('#ovDockerVer').textContent = t.dockerAvailable ? t.dockerVersion : 'Docker не обнаружен';
+
+  const sitesBadge = $('#navSitesCount');
+  sitesBadge.textContent = state.sites.length;
+  sitesBadge.classList.toggle('hidden', state.sites.length === 0);
+
+  const dockerBadge = $('#navDockerCount');
+  dockerBadge.textContent = state.containers.length;
+  dockerBadge.classList.toggle('hidden', state.containers.length === 0);
+}
+
+function renderOverviewLists() {
+  const ovSites = $('#ovSitesList');
+  if (state.sites.length === 0) {
+    ovSites.innerHTML = '<div class="empty-inline">Сайты не обнаружены</div>';
+  } else {
+    ovSites.innerHTML = state.sites
+      .slice(0, 5)
+      .map(
+        (s) => `
+      <div class="compact-row">
+        <div class="compact-main">
+          <span class="compact-name">${escapeHtml(s.name)}</span>
+          <span class="compact-sub mono">${escapeHtml(s.source)} · :${s.port}</span>
+        </div>
+        <a class="btn btn-secondary btn-sm" href="${escapeHtml(s.url)}" target="_blank" rel="noopener">Открыть</a>
+      </div>`
+      )
+      .join('');
+  }
+
+  const ovDocker = $('#ovDockerList');
+  if (state.containers.length === 0) {
+    ovDocker.innerHTML = '<div class="empty-inline">Контейнеры не обнаружены</div>';
+  } else {
+    ovDocker.innerHTML = state.containers
+      .slice(0, 5)
+      .map((c) => {
+        const isUp = c.state === 'running';
+        return `
+      <div class="compact-row">
+        <div class="compact-main">
+          <span class="compact-name"><span class="dot ${isUp ? 'dot-ok' : 'dot-bad'}"></span>${escapeHtml(c.name)}</span>
+          <span class="compact-sub mono">${escapeHtml(c.image)}</span>
+        </div>
+        <span class="badge ${isUp ? 'badge-ok' : 'badge-bad'}">${escapeHtml(c.state)}</span>
+      </div>`;
+      })
+      .join('');
+  }
+}
+
+// --- Sites ---
+function renderSites() {
+  const q = $('#sitesSearch').value.trim().toLowerCase();
+  const filtered = state.sites.filter((s) => {
+    if (state.sitesSource !== 'all' && s.source !== state.sitesSource) return false;
+    if (!q) return true;
+    return (
+      s.name.toLowerCase().includes(q) ||
+      s.url.toLowerCase().includes(q) ||
+      String(s.port).includes(q) ||
+      (s.target || '').toLowerCase().includes(q)
+    );
+  });
+
+  const grid = $('#sitesGrid');
+  if (filtered.length === 0) {
+    grid.innerHTML = '<div class="panel empty-state">Сайты по заданному фильтру не найдены</div>';
+    return;
+  }
+
+  grid.innerHTML = filtered
+    .map((s) => {
+      const code = state.siteChecks[s.port];
+      let statusBadge = '<span class="badge">Не проверен</span>';
+      if (code !== undefined) {
+        if (code >= 200 && code < 400) statusBadge = `<span class="badge badge-ok">HTTP ${code}</span>`;
+        else if (code === 0) statusBadge = `<span class="badge badge-bad">Нет ответа</span>`;
+        else statusBadge = `<span class="badge badge-amber">HTTP ${code}</span>`;
+      }
+      return `
+      <div class="site-card">
+        <div class="site-top">
+          <div>
+            <div class="site-name">${escapeHtml(s.name)}</div>
+            <a class="site-url mono" href="${escapeHtml(s.url)}" target="_blank" rel="noopener">${escapeHtml(s.url)}</a>
+          </div>
+          ${statusBadge}
+        </div>
+        <div class="site-meta mono">
+          <span class="badge">${escapeHtml(s.source)}</span>
+          <span>:${s.port}</span>
+          <span>→ ${escapeHtml(s.target)}</span>
+        </div>
+        <div class="site-actions">
+          <div style="display:flex;gap:6px">
+            <button type="button" class="btn btn-ghost btn-sm" data-site-action="copy" data-url="${escapeHtml(s.url)}">Копировать</button>
+            <button type="button" class="btn btn-ghost btn-sm mono" data-site-action="proto" data-url="${escapeHtml(s.url)}">${s.protocol === 'https' ? 'HTTPS' : 'HTTP'}</button>
+          </div>
+          <a class="btn btn-secondary btn-sm" href="${escapeHtml(s.url)}" target="_blank" rel="noopener">Открыть</a>
+        </div>
+      </div>`;
+    })
+    .join('');
+}
+
+$('#sitesGrid').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-site-action]');
+  if (!btn) return;
+  const url = btn.dataset.url;
+  if (btn.dataset.siteAction === 'copy') copyText(url);
+  else if (btn.dataset.siteAction === 'proto') {
+    const site = state.sites.find((s) => s.url === url);
+    if (!site) return;
+    site.protocol = site.protocol === 'https' ? 'http' : 'https';
+    site.ssl = site.protocol === 'https';
+    site.url = site.url.replace(/^https?:\/\//, `${site.protocol}://`);
+    renderSites();
+    renderOverviewLists();
+    populateSiteSelect();
+  }
+});
+
+$('#sitesSearch').addEventListener('input', renderSites);
+$('#sitesFilter').addEventListener('click', (e) => {
+  const pill = e.target.closest('.pill');
+  if (!pill) return;
+  $$('#sitesFilter .pill').forEach((p) => p.classList.remove('active'));
+  pill.classList.add('active');
+  state.sitesSource = pill.dataset.source;
+  renderSites();
+});
+
+$('#btnCheckSites').addEventListener('click', async () => {
+  if (state.demoMode) {
+    state.sites.forEach((s) => (state.siteChecks[s.port] = 200));
+    renderSites();
+    toast('Демо: все сайты ответили 200 OK');
+    return;
+  }
+  if (!state.connected) return toast('Сначала подключитесь к серверу', 'err');
+  try {
+    const ports = state.sites.map((s) => s.port);
+    const res = await api('/api/sites/check', { method: 'POST', body: JSON.stringify({ ports }) });
+    state.siteChecks = res.results || {};
+    renderSites();
+    toast('Проверка завершена');
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+});
+
+// --- Docker & Compose ---
+function renderDocker() {
+  const q = $('#dockerSearch').value.trim().toLowerCase();
+  const filtered = state.containers.filter((c) => {
+    if (state.dockerState === 'running' && c.state !== 'running') return false;
+    if (state.dockerState === 'stopped' && c.state === 'running') return false;
+    if (!q) return true;
+    return (
+      c.name.toLowerCase().includes(q) ||
+      c.image.toLowerCase().includes(q) ||
+      (c.composeProject || '').toLowerCase().includes(q)
+    );
+  });
+
+  const tbody = $('#dockerTableBody');
+  if (filtered.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">Контейнеры не найдены</td></tr>';
+  } else {
+    tbody.innerHTML = filtered
+      .map((c) => {
+        const isUp = c.state === 'running';
+        const portsShort = c.ports ? c.ports.split(',').slice(0, 2).join(', ') : '—';
+        return `
+        <tr>
+          <td>
+            <div class="c-name">${escapeHtml(c.name)}</div>
+            <div class="c-sub mono">${escapeHtml(c.shortId)}${c.composeProject ? ` · ${escapeHtml(c.composeProject)}` : ''}</div>
+          </td>
+          <td class="mono">${escapeHtml(c.image)}</td>
+          <td>
+            <span class="badge ${isUp ? 'badge-ok' : 'badge-bad'}">${escapeHtml(c.state)}</span>
+            <div class="c-sub">${escapeHtml(c.status)}</div>
+          </td>
+          <td class="mono" style="max-width:170px;word-break:break-word">${escapeHtml(portsShort)}</td>
+          <td class="mono">
+            <div>${escapeHtml(c.cpu)}</div>
+            <div class="c-sub">${escapeHtml(c.mem)}</div>
+          </td>
+          <td>
+            <div class="row-actions">
+              ${
+                isUp
+                  ? `<button type="button" class="btn btn-ghost btn-sm" data-dact="stop" data-id="${escapeHtml(c.id)}">Стоп</button>
+                     <button type="button" class="btn btn-secondary btn-sm" data-dact="restart" data-id="${escapeHtml(c.id)}">Рестарт</button>`
+                  : `<button type="button" class="btn btn-primary btn-sm" data-dact="start" data-id="${escapeHtml(c.id)}">Старт</button>`
+              }
+              <button type="button" class="btn btn-ghost btn-sm" data-dact="logs" data-id="${escapeHtml(c.id)}" data-name="${escapeHtml(c.name)}">Логи</button>
+              ${isUp ? `<button type="button" class="btn btn-ghost btn-sm" data-dact="shell" data-name="${escapeHtml(c.name)}">Shell</button>` : ''}
+              <button type="button" class="btn btn-danger btn-sm" data-dact="rm" data-id="${escapeHtml(c.id)}" data-name="${escapeHtml(c.name)}">Удалить</button>
+            </div>
+          </td>
+        </tr>`;
+      })
+      .join('');
+  }
+
+  $('#imagesTableBody').innerHTML =
+    state.images.length === 0
+      ? '<tr><td colspan="5" class="empty-cell">Образы не найдены</td></tr>'
+      : state.images
+          .map(
+            (img) => `
+          <tr>
+            <td class="mono">${escapeHtml(img.repository)}</td>
+            <td><span class="badge">${escapeHtml(img.tag)}</span></td>
+            <td class="mono">${escapeHtml(img.id)}</td>
+            <td class="mono">${escapeHtml(img.size)}</td>
+            <td>${escapeHtml(img.created)}</td>
+          </tr>`
+          )
+          .join('');
+
+  renderComposeStacks();
+}
+
+$('#dockerTableBody').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-dact]');
+  if (!btn) return;
+  const act = btn.dataset.dact;
+  if (act === 'logs') openLogs(btn.dataset.id, btn.dataset.name);
+  else if (act === 'shell') openContainerShell(btn.dataset.name);
+  else dockerAction(btn.dataset.id, act, btn.dataset.name || '');
+});
+
+function renderComposeStacks() {
+  const stacksMap = new Map();
+  for (const c of state.containers) {
+    if (!c.composeProject) continue;
+    if (!stacksMap.has(c.composeProject)) {
+      stacksMap.set(c.composeProject, { project: c.composeProject, workDir: c.composeWorkDir || '', containers: [] });
+    }
+    const st = stacksMap.get(c.composeProject);
+    if (!st.workDir && c.composeWorkDir) st.workDir = c.composeWorkDir;
+    st.containers.push(c);
+  }
+  const stacks = [...stacksMap.values()];
+  const tbody = $('#composeTableBody');
+  if (stacks.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="4" class="empty-cell">Compose-стеки не обнаружены</td></tr>';
+    return;
+  }
+  tbody.innerHTML = stacks
+    .map((st) => {
+      const running = st.containers.filter((c) => c.state === 'running').length;
+      return `
+      <tr>
+        <td>
+          <div class="c-name">${escapeHtml(st.project)}</div>
+          <div class="c-sub mono">${running} / ${st.containers.length} запущено</div>
+        </td>
+        <td class="mono">${escapeHtml(st.workDir || '—')}</td>
+        <td class="mono">${st.containers.map((c) => escapeHtml(c.composeService || c.name)).join(', ')}</td>
+        <td>
+          <div class="row-actions">
+            <button type="button" class="btn btn-primary btn-sm" data-compose-action="up" data-project="${escapeHtml(st.project)}" data-workdir="${escapeHtml(st.workDir)}">Up</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-compose-action="restart" data-project="${escapeHtml(st.project)}" data-workdir="${escapeHtml(st.workDir)}">Рестарт</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-compose-action="pull" data-project="${escapeHtml(st.project)}" data-workdir="${escapeHtml(st.workDir)}">Pull</button>
+            <button type="button" class="btn btn-danger btn-sm" data-compose-action="down" data-project="${escapeHtml(st.project)}" data-workdir="${escapeHtml(st.workDir)}">Down</button>
+          </div>
+        </td>
+      </tr>`;
+    })
+    .join('');
+}
+
+$('#composeTableBody').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-compose-action]');
+  if (!btn) return;
+  composeAction(btn.dataset.project, btn.dataset.workdir, btn.dataset.composeAction);
+});
+
+async function composeAction(project, workDir, action) {
+  if (!workDir) return toast('Неизвестна папка Compose-проекта', 'err');
+  toast(`Выполняется compose ${action} для ${project}...`);
+  try {
+    await api(`/api/docker/compose/${action}`, { method: 'POST', body: JSON.stringify({ project, workDir }) });
+    toast(`Compose ${project}: ${action} выполнено`);
+    await refreshAll();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+async function dockerAction(id, action, name = '') {
+  if (state.demoMode) return toast(`Демо-режим: действие "${action}" недоступно`, 'err');
+  if (action === 'rm' && !confirm(`Удалить контейнер ${name || id}?`)) return;
+  try {
+    await api(`/api/docker/${encodeURIComponent(id)}/${action}`, { method: 'POST' });
+    toast(`Выполнено: ${action}`);
+    await refreshAll();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+async function openLogs(id, name) {
+  state.currentLogsId = id;
+  $('#logsTitle').textContent = `Логи: ${name}`;
+  $('#logsSub').textContent = id.slice(0, 12);
+  $('#logsDrawer').classList.remove('hidden');
+  await loadLogs();
+}
+
+async function loadLogs() {
+  if (state.demoMode) {
+    $('#logsContent').textContent = '[2026-12-14T10:00:01Z] Server listening on :80\n[2026-12-14T10:02:14Z] GET /api/health 200 OK';
+    return;
+  }
+  if (!state.currentLogsId) return;
+  $('#logsContent').textContent = 'Загрузка логов...';
+  try {
+    const res = await api(`/api/docker/${encodeURIComponent(state.currentLogsId)}/logs?tail=300`);
+    const out = $('#logsContent');
+    out.textContent = res.logs || '(логи пусты)';
+    out.scrollTop = out.scrollHeight;
+  } catch (err) {
+    $('#logsContent').textContent = `Ошибка: ${err.message}`;
+  }
+}
+
+function stopLogsStream() {
+  if (state.logsWs) {
+    try { state.logsWs.close(); } catch (_) {}
+    state.logsWs = null;
+  }
+  $('#btnStreamLogs').textContent = 'Live: ВЫКЛ';
+  $('#btnStreamLogs').classList.remove('btn-live-on');
+}
+
+$('#btnStreamLogs').addEventListener('click', () => {
+  if (state.logsWs) return stopLogsStream();
+  if (!state.connected || !state.currentLogsId) return toast('Нет подключения к серверу', 'err');
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const ws = new WebSocket(`${proto}://${location.host}/ws/logs?id=${encodeURIComponent(state.currentLogsId)}&sessionId=${encodeURIComponent(state.activeDeviceTabId || 'default')}`);
+  state.logsWs = ws;
+  const out = $('#logsContent');
+  out.textContent = '';
+  $('#btnStreamLogs').textContent = 'Live: ВКЛ';
+  $('#btnStreamLogs').classList.add('btn-live-on');
+  ws.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'data') {
+        out.textContent += msg.data;
+        out.scrollTop = out.scrollHeight;
+      }
+    } catch (_) {}
+  };
+  ws.onclose = () => stopLogsStream();
+});
+
+$('#btnRefreshLogs').addEventListener('click', loadLogs);
+$('#btnCloseLogs').addEventListener('click', () => {
+  stopLogsStream();
+  $('#logsDrawer').classList.add('hidden');
+});
+
+function openContainerShell(name) {
+  switchView('ssh');
+  createTerminalTab(`exec ${name}`, `docker exec -it ${name} sh || docker exec -it ${name} bash`);
+}
+
+$('#dockerSearch').addEventListener('input', renderDocker);
+$('#dockerStateFilter').addEventListener('click', (e) => {
+  const pill = e.target.closest('.pill');
+  if (!pill) return;
+  $$('#dockerStateFilter .pill').forEach((p) => p.classList.remove('active'));
+  pill.classList.add('active');
+  state.dockerState = pill.dataset.state;
+  renderDocker();
+});
+
+$('#dockerTabSwitch').addEventListener('click', (e) => {
+  const pill = e.target.closest('.pill');
+  if (!pill) return;
+  $$('#dockerTabSwitch .pill').forEach((p) => p.classList.remove('active'));
+  pill.classList.add('active');
+  state.dockerTab = pill.dataset.dtab;
+  $('#dockerContainersWrap').classList.toggle('hidden', state.dockerTab !== 'containers');
+  $('#dockerComposeWrap').classList.toggle('hidden', state.dockerTab !== 'compose');
+  $('#dockerImagesWrap').classList.toggle('hidden', state.dockerTab !== 'images');
+  $('#dockerStateFilter').classList.toggle('hidden', state.dockerTab !== 'containers');
+});
+
+$('#btnDockerPrune').addEventListener('click', async () => {
+  if (state.demoMode || !state.connected) return toast('Подключитесь к серверу', 'err');
+  if (!confirm('Очистить неиспользуемые образы, остановленные контейнеры и кэш Docker?')) return;
+  try {
+    await api('/api/docker/prune', { method: 'POST' });
+    toast('Docker кэш очищен');
+    await refreshAll();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+});
+
+// --- SSH Terminal (xterm.js + Binary WS + Mobile Extra Keys) ---
+function createTerminalTab(title, initialCmd = '') {
+  const id = `term-${++state.termCounter}`;
+  const label = title || `SSH #${state.termCounter}`;
+
+  const pane = document.createElement('div');
+  pane.className = 'term-pane';
+  pane.id = id;
+  $('#terminalStage').appendChild(pane);
+
+  const term = new window.Terminal({
+    cursorBlink: true,
+    scrollback: 2500,
+    fontSize: 12.5,
+    fontFamily: "'JetBrains Mono', monospace",
+    theme: {
+      background: '#0d0e11',
+      foreground: '#eceef2',
+      cursor: '#f59e0b',
+      selectionBackground: 'rgba(245, 158, 11, 0.25)',
+    },
+  });
+  const fitAddon = new window.FitAddon.FitAddon();
+  term.loadAddon(fitAddon);
+  term.open(pane);
+
+  const tabObj = { id, deviceTabId: state.activeDeviceTabId, label, term, fitAddon, ws: null, pane, closing: false, exitShown: false, renderer: 'dom' };
+  state.termTabs.push(tabObj);
+  activateTerminalTab(id);
+
+  setTimeout(() => {
+    fitAddon.fit();
+    connectTerminalWs(tabObj, initialCmd);
+  }, 60);
+}
+
+function sendTerminalPayload(tabObj, data) {
+  if (!tabObj || !tabObj.ws || tabObj.ws.readyState !== WebSocket.OPEN) return;
+  let out = data;
+  if (state.termModCtrl && out.length === 1) {
+    const code = out.toUpperCase().charCodeAt(0);
+    if (code >= 64 && code <= 95) {
+      out = String.fromCharCode(code - 64);
+    }
+    state.termModCtrl = false;
+    $('#btnModCtrl')?.classList.remove('active');
+  }
+  if (state.termModAlt && out.length === 1) {
+    out = '\x1b' + out;
+    state.termModAlt = false;
+    $('#btnModAlt')?.classList.remove('active');
+  }
+  tabObj.ws.send(JSON.stringify({ type: 'input', data: out }));
+}
+
+function connectTerminalWs(tabObj, initialCmd = '') {
+  if (!state.connected) {
+    tabObj.term.writeln('\x1b[33mНет активного SSH-подключения.\x1b[0m Нажмите на сервер вверху.');
+    return;
+  }
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const cols = tabObj.term.cols || 60;
+  const rows = tabObj.term.rows || 22;
+  const qs = new URLSearchParams({ cols, rows, cmd: initialCmd, sessionId: tabObj.deviceTabId || 'default' });
+  const ws = new WebSocket(`${proto}://${location.host}/ws/ssh?${qs.toString()}`);
+  ws.binaryType = 'arraybuffer';
+  tabObj.ws = ws;
+
+  ws.onmessage = (ev) => {
+    if (ev.data instanceof ArrayBuffer) {
+      tabObj.term.write(new Uint8Array(ev.data));
+      return;
+    }
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'data') tabObj.term.write(msg.data);
+      else if (msg.type === 'error') tabObj.term.writeln(`\r\n\x1b[31m${msg.message}\x1b[0m`);
+      else if (msg.type === 'exit') {
+        tabObj.exitShown = true;
+        tabObj.term.writeln('\r\n\x1b[90m[Сессия завершена]\x1b[0m');
+        if (state.connected && tabObj.deviceTabId === state.activeDeviceTabId) {
+          api('/api/status').then((st) => {
+            if (!st.connected) markDisconnected('SSH-соединение разорвано');
+          }).catch(() => {});
+        }
+      }
+    } catch (_) {}
+  };
+
+  ws.onclose = () => {
+    if (!tabObj.closing && !tabObj.exitShown && state.connected) {
+      tabObj.exitShown = true;
+      tabObj.term.writeln('\r\n\x1b[90m[Соединение закрыто]\x1b[0m');
+    }
+  };
+
+  tabObj.term.onData((data) => sendTerminalPayload(tabObj, data));
+  tabObj.term.onResize(({ cols, rows }) => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+    }
+  });
+}
+
+function activateTerminalTab(id) {
+  state.activeTermId = id;
+  renderTermTabs();
+  state.termTabs.forEach((t) => {
+    t.pane.classList.toggle('active', t.id === id);
+    if (t.id === id) {
+      setTimeout(() => {
+        t.fitAddon.fit();
+        t.term.focus();
+      }, 40);
+    }
+  });
+}
+
+function closeTerminalTab(id) {
+  const idx = state.termTabs.findIndex((t) => t.id === id);
+  if (idx === -1) return;
+  const [tab] = state.termTabs.splice(idx, 1);
+  tab.closing = true;
+  try { tab.ws?.close(); } catch (_) {}
+  tab.term.dispose();
+  tab.pane.remove();
+  const remaining = state.termTabs.filter((t) => t.deviceTabId === state.activeDeviceTabId);
+  if (state.activeTermId === id && remaining.length > 0) {
+    activateTerminalTab(remaining[remaining.length - 1].id);
+  } else {
+    if (state.activeTermId === id) state.activeTermId = null;
+    renderTermTabs();
+  }
+}
+
+function renderTermTabs() {
+  const devTerms = state.termTabs.filter((t) => t.deviceTabId === state.activeDeviceTabId);
+  $('#termTabs').innerHTML = devTerms
+    .map(
+      (t) => `
+    <div class="term-tab ${t.id === state.activeTermId ? 'active' : ''}" data-tid="${t.id}">
+      <span class="mono">${escapeHtml(t.label)}</span>
+      <span class="term-tab-close" data-close="${t.id}">✕</span>
+    </div>`
+    )
+    .join('');
+}
+
+$('#termTabs').addEventListener('click', (e) => {
+  const closeId = e.target.dataset.close;
+  if (closeId) return closeTerminalTab(closeId);
+  const tab = e.target.closest('.term-tab');
+  if (tab) activateTerminalTab(tab.dataset.tid);
+});
+
+$('#btnNewTermTab').addEventListener('click', () => createTerminalTab());
+
+$$('.quick-cmds .btn-chip').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const active = state.termTabs.find((t) => t.id === state.activeTermId);
+    if (!active || !active.ws || active.ws.readyState !== WebSocket.OPEN) return toast('Терминал не подключен', 'err');
+    active.ws.send(JSON.stringify({ type: 'input', data: btn.dataset.cmd + '\n' }));
+    active.term.focus();
+  });
+});
+
+$('#mobileTermKeys').addEventListener('click', (e) => {
+  const btn = e.target.closest('.term-key');
+  if (!btn) return;
+  const mod = btn.dataset.mod;
+  if (mod === 'ctrl') {
+    state.termModCtrl = !state.termModCtrl;
+    btn.classList.toggle('active', state.termModCtrl);
+    return;
+  }
+  if (mod === 'alt') {
+    state.termModAlt = !state.termModAlt;
+    btn.classList.toggle('active', state.termModAlt);
+    return;
+  }
+  const active = state.termTabs.find((t) => t.id === state.activeTermId);
+  if (!active || !active.ws || active.ws.readyState !== WebSocket.OPEN) return toast('Терминал не подключен', 'err');
+  const rawSeq = btn.dataset.seq || '';
+  const decoded = rawSeq
+    .replace(/\\x1b/g, '\x1b')
+    .replace(/\\x03/g, '\x03')
+    .replace(/\\x04/g, '\x04')
+    .replace(/\\t/g, '\t');
+  active.ws.send(JSON.stringify({ type: 'input', data: decoded }));
+  active.term.focus();
+});
+
+let termFitTimer = null;
+function scheduleTerminalFit() {
+  clearTimeout(termFitTimer);
+  termFitTimer = setTimeout(() => {
+    const active = state.termTabs.find((t) => t.id === state.activeTermId && t.deviceTabId === state.activeDeviceTabId);
+    if (active && active.pane.classList.contains('active')) {
+      active.fitAddon.fit();
+    }
+  }, 100);
+}
+window.addEventListener('resize', scheduleTerminalFit);
+if (typeof ResizeObserver !== 'undefined' && $('#terminalStage')) {
+  new ResizeObserver(scheduleTerminalFit).observe($('#terminalStage'));
+}
+
+// --- Modal & Connect Controls ---
+$('#btnConnectModal').addEventListener('click', () => {
+  $('#connectError').classList.add('hidden');
+  $('#connectModal').classList.remove('hidden');
+});
+$('#btnCloseModal').addEventListener('click', () => $('#connectModal').classList.add('hidden'));
+
+$('#savedServersSelect').addEventListener('change', (e) => {
+  const id = e.target.value;
+  $('#btnDeleteSavedServer').disabled = !id;
+  const srv = state.servers.find((s) => s.id === id);
+  fillServerForm(srv || null);
+});
+
+$('#btnSaveServer').addEventListener('click', async () => {
+  const host = $('#inpHost').value.trim();
+  const port = Number($('#inpPort').value) || 22;
+  const username = $('#inpUser').value.trim();
+  const password = $('#inpPass').value;
+  const name = $('#inpServerName').value.trim();
+  const id = $('#savedServersSelect').value || undefined;
+  if (!host || !username) return toast('Укажите хост и пользователя', 'err');
+  try {
+    const res = await api('/api/servers', {
+      method: 'POST',
+      body: JSON.stringify({ id, name, host, port, username, password, setActive: true }),
+    });
+    state.servers = res.items || [];
+    state.activeServerId = res.activeId;
+    renderSavedServers();
+    syncActiveDeviceTab(res.item);
+    toast('Сервер сохранён');
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+});
+
+$('#btnDeleteSavedServer').addEventListener('click', async () => {
+  const id = $('#savedServersSelect').value;
+  if (!id || !confirm('Удалить этот сервер из списка?')) return;
+  try {
+    const res = await api(`/api/servers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    state.servers = res.items || [];
+    state.activeServerId = res.activeId;
+    renderSavedServers();
+    fillServerForm(state.servers.find((s) => s.id === state.activeServerId) || null);
+    toast('Сервер удалён');
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+});
+
+$('#connectForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const errBox = $('#connectError');
+  errBox.classList.add('hidden');
+  const btn = $('#btnDoConnect');
+  btn.disabled = true;
+  btn.textContent = 'Подключение...';
+  try {
+    const res = await api('/api/connect', {
+      method: 'POST',
+      body: JSON.stringify({
+        host: $('#inpHost').value.trim(),
+        port: Number($('#inpPort').value) || 22,
+        username: $('#inpUser').value.trim(),
+        password: $('#inpPass').value,
+      }),
+    });
+    state.connected = res.connected;
+    state.demoMode = false;
+    state.host = res.host;
+    state.port = res.port;
+    state.username = res.username;
+    syncActiveDeviceTab({
+      name: $('#inpServerName').value.trim() || `${res.username}@${res.host}`,
+      host: res.host,
+      port: res.port,
+      username: res.username,
+      password: $('#inpPass').value,
+    });
+    $('#connectModal').classList.add('hidden');
+    updateConnectionUI();
+    renderDeviceTabs();
+    toast(`Подключено к ${state.username}@${state.host}`);
+    startLivePolling();
+    await refreshAll();
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.classList.remove('hidden');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Подключиться';
+  }
+});
+
+$('#btnDisconnect').addEventListener('click', async () => {
+  await api('/api/disconnect', { method: 'POST' });
+  state.connected = false;
+  stopLivePolling();
+  updateConnectionUI();
+  renderDeviceTabs();
+  $('#connectModal').classList.add('hidden');
+  toast('SSH отключен');
+});
+
+$('#btnInstallSshKey').addEventListener('click', async () => {
+  const errBox = $('#connectError');
+  errBox.classList.add('hidden');
+  const btn = $('#btnInstallSshKey');
+  btn.disabled = true;
+  btn.textContent = 'Установка...';
+  try {
+    const res = await api('/api/setup-ssh-key', {
+      method: 'POST',
+      body: JSON.stringify({
+        host: $('#inpHost').value.trim(),
+        port: Number($('#inpPort').value) || 22,
+        username: $('#inpUser').value.trim(),
+        password: $('#inpPass').value,
+      }),
+    });
+    state.connected = res.connected;
+    state.host = res.host;
+    state.port = res.port;
+    state.username = res.username;
+    state.availableKeys = res.availableKeys || [];
+    $('#keyHint').textContent = `Ключ установлен! Найдены: ${state.availableKeys.join(', ')}`;
+    $('#connectModal').classList.add('hidden');
+    updateConnectionUI();
+    renderDeviceTabs();
+    toast('SSH-ключ установлен!');
+    startLivePolling();
+    await refreshAll();
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.classList.remove('hidden');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Установить ключ';
+  }
+});
+
+// --- SFTP File Manager ---
+function formatBytes(b) {
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function loadSftpDir(dirPath) {
+  if (!state.connected) return;
+  try {
+    const res = await api(`/api/sftp/list?path=${encodeURIComponent(dirPath || '')}`);
+    state.sftpPath = res.path;
+    state.sftpItems = res.items || [];
+    $('#sftpPathInput').value = state.sftpPath;
+    renderSftp();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+function renderSftp() {
+  const tbody = $('#sftpTableBody');
+  if (state.sftpItems.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="4" class="empty-cell">Папка пуста</td></tr>';
+    return;
+  }
+  tbody.innerHTML = state.sftpItems
+    .map((item) => {
+      const fullPath = (state.sftpPath === '/' ? '' : state.sftpPath) + '/' + item.name;
+      const isDir = item.type === 'dir';
+      return `
+      <tr>
+        <td class="mono">
+          ${
+            isDir
+              ? `<button type="button" class="btn-link mono" data-sftp-action="dir" data-path="${escapeHtml(fullPath)}">📁 ${escapeHtml(item.name)}</button>`
+              : `<span>📄 ${escapeHtml(item.name)}</span>`
+          }
+        </td>
+        <td><span class="badge">${escapeHtml(item.type)}</span></td>
+        <td class="mono">${isDir ? '—' : formatBytes(item.size)}</td>
+        <td>
+          <div class="row-actions">
+            ${
+              !isDir
+                ? `<button type="button" class="btn btn-secondary btn-sm" data-sftp-action="edit" data-path="${escapeHtml(fullPath)}">Редактор</button>
+                   <button type="button" class="btn btn-ghost btn-sm" data-sftp-action="download" data-path="${escapeHtml(fullPath)}">Скачать</button>`
+                : ''
+            }
+            <button type="button" class="btn btn-danger btn-sm" data-sftp-action="delete" data-path="${escapeHtml(fullPath)}" data-type="${escapeHtml(item.type)}" data-name="${escapeHtml(item.name)}">Удалить</button>
+          </div>
+        </td>
+      </tr>`;
+    })
+    .join('');
+}
+
+$('#sftpTableBody').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-sftp-action]');
+  if (!btn) return;
+  const action = btn.dataset.sftpAction;
+  const path = btn.dataset.path;
+  if (action === 'dir') loadSftpDir(path);
+  else if (action === 'edit') openSftpFile(path);
+  else if (action === 'download') {
+    if (window.AndroidBridge?.downloadSftp) {
+      window.AndroidBridge.downloadSftp(path, state.activeDeviceTabId || 'default');
+    } else {
+      location.href = `/api/sftp/download?path=${encodeURIComponent(path)}&sessionId=${encodeURIComponent(state.activeDeviceTabId || 'default')}`;
+    }
+  } else if (action === 'delete') deleteSftpItem(path, btn.dataset.type, btn.dataset.name);
+});
+
+async function openSftpFile(filePath) {
+  try {
+    const res = await api(`/api/sftp/read?path=${encodeURIComponent(filePath)}`);
+    state.editingFilePath = res.path;
+    $('#editorTitle').textContent = res.path.split('/').pop();
+    $('#editorPath').textContent = res.path;
+    $('#editorContent').value = res.content;
+    $('#editorDrawer').classList.remove('hidden');
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+async function deleteSftpItem(targetPath, type, name) {
+  if (!confirm(`Удалить ${type === 'dir' ? 'папку' : 'файл'} "${name}"?`)) return;
+  try {
+    await api('/api/sftp/delete', { method: 'POST', body: JSON.stringify({ path: targetPath, type }) });
+    toast('Удалено');
+    await loadSftpDir(state.sftpPath);
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+$('#btnSaveFile').addEventListener('click', async () => {
+  if (!state.editingFilePath) return;
+  try {
+    await api('/api/sftp/write', { method: 'POST', body: JSON.stringify({ path: state.editingFilePath, content: $('#editorContent').value }) });
+    toast('Файл сохранён');
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+});
+
+$('#btnCloseEditor').addEventListener('click', () => $('#editorDrawer').classList.add('hidden'));
+$('#btnSftpGo').addEventListener('click', () => loadSftpDir($('#sftpPathInput').value.trim()));
+$('#btnSftpRefresh').addEventListener('click', () => loadSftpDir(state.sftpPath));
+$('#btnSftpUp').addEventListener('click', () => {
+  const parts = state.sftpPath.split('/').filter(Boolean);
+  parts.pop();
+  loadSftpDir('/' + parts.join('/'));
+});
+$('#btnSftpNewFolder').addEventListener('click', async () => {
+  const name = prompt('Имя новой папки:');
+  if (!name) return;
+  const newPath = (state.sftpPath === '/' ? '' : state.sftpPath) + '/' + name.trim();
+  try {
+    await api('/api/sftp/mkdir', { method: 'POST', body: JSON.stringify({ path: newPath }) });
+    toast('Папка создана');
+    await loadSftpDir(state.sftpPath);
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+});
+$$('.sftp-bm').forEach((btn) => btn.addEventListener('click', () => loadSftpDir(btn.dataset.path)));
+
+// --- Systemd Services ---
+async function loadServices() {
+  if (!state.connected) return;
+  try {
+    const res = await api('/api/services');
+    state.services = res.services || [];
+    renderServices();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+
+function renderServices() {
+  const q = $('#servicesSearch').value.trim().toLowerCase();
+  const filtered = state.services.filter((s) => {
+    if (state.servicesFilter === 'active' && s.active !== 'active') return false;
+    if (state.servicesFilter === 'failed' && s.active !== 'failed') return false;
+    if (!q) return true;
+    return s.unit.toLowerCase().includes(q) || s.description.toLowerCase().includes(q);
+  });
+
+  const tbody = $('#servicesTableBody');
+  if (filtered.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="4" class="empty-cell">Службы не найдены</td></tr>';
+    return;
+  }
+  tbody.innerHTML = filtered
+    .map((s) => {
+      const isOk = s.active === 'active';
+      const isFail = s.active === 'failed';
+      return `
+      <tr>
+        <td class="mono c-name">${escapeHtml(s.unit)}</td>
+        <td><span class="badge ${isOk ? 'badge-ok' : isFail ? 'badge-bad' : ''}">${escapeHtml(s.active)} (${escapeHtml(s.sub)})</span></td>
+        <td>${escapeHtml(s.description)}</td>
+        <td>
+          <div class="row-actions">
+            ${
+              isOk
+                ? `<button type="button" class="btn btn-secondary btn-sm" data-svc-action="restart" data-unit="${escapeHtml(s.unit)}">Рестарт</button>
+                   <button type="button" class="btn btn-ghost btn-sm" data-svc-action="stop" data-unit="${escapeHtml(s.unit)}">Стоп</button>`
+                : `<button type="button" class="btn btn-primary btn-sm" data-svc-action="start" data-unit="${escapeHtml(s.unit)}">Старт</button>`
+            }
+          </div>
+        </td>
+      </tr>`;
+    })
+    .join('');
+}
+
+$('#servicesTableBody').addEventListener('click', async (e) => {
+  const btn = e.target.closest('button[data-svc-action]');
+  if (!btn) return;
+  const unit = btn.dataset.unit;
+  const action = btn.dataset.svcAction;
+  try {
+    await api(`/api/services/${encodeURIComponent(unit)}/${action}`, { method: 'POST' });
+    toast(`Служба ${unit}: ${action}`);
+    await loadServices();
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+});
+
+$('#servicesSearch').addEventListener('input', renderServices);
+$('#btnServicesRefresh').addEventListener('click', loadServices);
+$('#servicesFilter').addEventListener('click', (e) => {
+  const pill = e.target.closest('.pill');
+  if (!pill) return;
+  $$('#servicesFilter .pill').forEach((p) => p.classList.remove('active'));
+  pill.classList.add('active');
+  state.servicesFilter = pill.dataset.sfilter;
+  renderServices();
+});
+
+$('#btnAlertBadge').addEventListener('click', () => {
+  toast($('#btnAlertBadge').title || 'Нет предупреждений', 'err');
+});
+
+$('#setDemoMode').addEventListener('change', (e) => {
+  state.demoMode = e.target.checked;
+  updateConnectionUI();
+  if (state.demoMode) {
+    startLivePolling();
+    refreshAll();
+    toast('Включён демо-режим');
+  } else {
+    stopLivePolling();
+  }
+});
+
+$('#btnLiveToggle').addEventListener('click', () => {
+  state.livePolling = !state.livePolling;
+  updateLiveButton();
+  if (state.livePolling && (state.connected || state.demoMode)) startLivePolling();
+});
+
+$('#btnRefresh').addEventListener('click', refreshAll);
+
+// --- Passwords Vault ---
+function populateSiteSelect() {
+  const sel = $('#passSiteSelect');
+  const current = sel.value;
+  const opts = state.sites.map(
+    (s) => `<option value="${escapeHtml(s.url)}" data-name="${escapeHtml(s.name)}">${escapeHtml(s.name)} (${escapeHtml(s.url)})</option>`
+  );
+  opts.push('<option value="__custom__">Другой сайт / указать вручную...</option>');
+  sel.innerHTML = opts.join('');
+  if (current && [...sel.options].some((o) => o.value === current)) sel.value = current;
+  $('#passCustomSiteWrap').classList.toggle('hidden', sel.value !== '__custom__');
+}
+
+$('#passSiteSelect').addEventListener('change', (e) => {
+  $('#passCustomSiteWrap').classList.toggle('hidden', e.target.value !== '__custom__');
+});
+
+$('#btnGenPass').addEventListener('click', () => {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%&*_-';
+  const arr = new Uint32Array(16);
+  crypto.getRandomValues(arr);
+  $('#passPassword').value = [...arr].map((n) => chars[n % chars.length]).join('');
+});
+
+async function fetchPasswords() {
+  try {
+    const res = await api('/api/passwords');
+    state.passwords = res.items || [];
+    renderPasswords();
+  } catch (_) {}
+}
+
+function renderPasswords() {
+  $('#navPassCount').textContent = state.passwords.length;
+  const q = $('#passSearch').value.trim().toLowerCase();
+  const filtered = state.passwords.filter((p) => {
+    if (!q) return true;
+    return (
+      p.siteName.toLowerCase().includes(q) ||
+      p.siteUrl.toLowerCase().includes(q) ||
+      p.username.toLowerCase().includes(q) ||
+      (p.note || '').toLowerCase().includes(q)
+    );
+  });
+
+  const tbody = $('#passTableBody');
+  if (filtered.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="5" class="empty-cell">Сохранённых паролей не найдено</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = filtered
+    .map((p) => {
+      const shown = state.revealedPasswords.has(p.id);
+      return `
+      <tr>
+        <td>
+          <div class="c-name">${escapeHtml(p.siteName)}</div>
+          ${p.siteUrl ? `<a class="site-url mono" href="${escapeHtml(p.siteUrl)}" target="_blank" rel="noopener">${escapeHtml(p.siteUrl)}</a>` : ''}
+        </td>
+        <td class="mono">
+          <span>${escapeHtml(p.username)}</span>
+          <button type="button" class="btn btn-ghost btn-sm" style="margin-left:4px" data-pass-action="copy-user" data-id="${escapeHtml(p.id)}">Копир.</button>
+        </td>
+        <td class="mono">
+          <span>${shown ? escapeHtml(p.password) : '••••••••'}</span>
+          <button type="button" class="btn btn-ghost btn-sm" style="margin-left:4px" data-pass-action="toggle" data-id="${escapeHtml(p.id)}">${shown ? 'Скрыть' : 'Показ.'}</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-pass-action="copy-pass" data-id="${escapeHtml(p.id)}">Копир.</button>
+        </td>
+        <td>${escapeHtml(p.note || '—')}</td>
+        <td>
+          <div class="row-actions">
+            <button type="button" class="btn btn-danger btn-sm" data-pass-action="delete" data-id="${escapeHtml(p.id)}">Удалить</button>
+          </div>
+        </td>
+      </tr>`;
+    })
+    .join('');
+}
+
+$('#passTableBody').addEventListener('click', async (e) => {
+  const btn = e.target.closest('button[data-pass-action]');
+  if (!btn) return;
+  const id = btn.dataset.id;
+  const action = btn.dataset.passAction;
+  const entry = state.passwords.find((x) => x.id === id);
+  if (action === 'copy-user' && entry) copyText(entry.username);
+  else if (action === 'toggle') {
+    if (state.revealedPasswords.has(id)) state.revealedPasswords.delete(id);
+    else state.revealedPasswords.add(id);
+    renderPasswords();
+  } else if (action === 'copy-pass' && entry) copyText(entry.password);
+  else if (action === 'delete') {
+    if (!confirm('Удалить эту запись пароля?')) return;
+    try {
+      await api(`/api/passwords/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      state.passwords = state.passwords.filter((p) => p.id !== id);
+      renderPasswords();
+      toast('Запись удалена');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+});
+
+$('#passSearch').addEventListener('input', renderPasswords);
+
+$('#btnExportPass').addEventListener('click', () => {
+  saveFileNativeOrBlob(`terminator-passwords-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(state.passwords, null, 2));
+  toast('Пароли экспортированы');
+});
+$('#btnImportPass').addEventListener('click', () => $('#inpImportPass').click());
+$('#inpImportPass').addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const parsed = JSON.parse(await file.text());
+    const items = Array.isArray(parsed) ? parsed : parsed.items;
+    const res = await api('/api/passwords/import', { method: 'POST', body: JSON.stringify({ items }) });
+    state.passwords = res.items || [];
+    renderPasswords();
+    toast(`Импортировано: ${res.added}`);
+  } catch (err) {
+    toast(`Ошибка импорта: ${err.message}`, 'err');
+  }
+});
+
+$('#btnExportServers').addEventListener('click', () => {
+  saveFileNativeOrBlob(`terminator-servers-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(state.servers, null, 2));
+  toast('Серверы экспортированы');
+});
+$('#btnImportServers').addEventListener('click', () => $('#inpImportServers').click());
+$('#inpImportServers').addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const parsed = JSON.parse(await file.text());
+    const items = Array.isArray(parsed) ? parsed : parsed.items;
+    const res = await api('/api/servers/import', { method: 'POST', body: JSON.stringify({ items }) });
+    state.servers = res.items || [];
+    state.activeServerId = res.activeId;
+    renderSavedServers();
+    toast(`Импортировано серверов: ${res.added}`);
+  } catch (err) {
+    toast(`Ошибка импорта: ${err.message}`, 'err');
+  }
+});
+
+$('#passForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const sel = $('#passSiteSelect');
+  let siteName = '';
+  let siteUrl = '';
+  if (sel.value === '__custom__') {
+    const val = $('#passCustomSite').value.trim();
+    if (!val) return toast('Укажите название или URL сайта', 'err');
+    siteName = val.replace(/^https?:\/\//, '');
+    siteUrl = /^https?:\/\//.test(val) ? val : '';
+  } else {
+    const opt = sel.options[sel.selectedIndex];
+    siteUrl = sel.value;
+    siteName = opt?.dataset?.name || siteUrl;
+  }
+  try {
+    const res = await api('/api/passwords', {
+      method: 'POST',
+      body: JSON.stringify({
+        siteName,
+        siteUrl,
+        username: $('#passUsername').value.trim(),
+        password: $('#passPassword').value,
+        note: $('#passNote').value.trim(),
+      }),
+    });
+    state.passwords.unshift(res.item);
+    $('#passUsername').value = '';
+    $('#passPassword').value = '';
+    $('#passNote').value = '';
+    renderPasswords();
+    toast('Пароль сохранён');
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+});
+
+// --- Appearance & Settings ---
+function applyAppearance() {
+  document.documentElement.setAttribute('data-theme', state.theme);
+  document.documentElement.style.setProperty('--accent-amber', state.accentColor);
+  $('#setTheme').value = state.theme;
+  $('#setAccentCustom').value = state.accentColor;
+  $('#setPollInterval').value = String(state.pollIntervalMs);
+  $('#setAutoConnect').checked = state.autoConnect;
+  $$('#accentSwatches .swatch').forEach((sw) => {
+    sw.classList.toggle('active', sw.dataset.color.toLowerCase() === state.accentColor.toLowerCase());
+  });
+  if (window.AndroidBridge?.setTheme) {
+    window.AndroidBridge.setTheme(state.theme);
+  }
+}
+
+$('#setTheme').addEventListener('change', (e) => {
+  state.theme = e.target.value;
+  saveAppSettings();
+  applyAppearance();
+});
+$('#accentSwatches').addEventListener('click', (e) => {
+  const sw = e.target.closest('.swatch');
+  if (!sw) return;
+  state.accentColor = sw.dataset.color;
+  saveAppSettings();
+  applyAppearance();
+});
+$('#setAccentCustom').addEventListener('input', (e) => {
+  state.accentColor = e.target.value;
+  saveAppSettings();
+  applyAppearance();
+});
+$('#setPollInterval').addEventListener('change', (e) => {
+  state.pollIntervalMs = Number(e.target.value) || 2000;
+  saveAppSettings();
+  if (state.connected || state.demoMode) startLivePolling();
+  toast(`Интервал обновления: ${state.pollIntervalMs / 1000} сек`);
+});
+$('#setAutoConnect').addEventListener('change', (e) => {
+  state.autoConnect = e.target.checked;
+  saveAppSettings();
+});
+$('#btnResetSettings').addEventListener('click', () => {
+  state.theme = 'dark';
+  state.accentColor = '#F59E0B';
+  state.pollIntervalMs = 2000;
+  state.autoConnect = true;
+  saveAppSettings();
+  applyAppearance();
+  toast('Настройки сброшены');
+});
+
+// --- Diagnostics ---
+function setDiagChip(id, text, level = '') {
+  const el = $(id);
+  if (!el) return;
+  el.textContent = text;
+  el.className = `diag-chip-val mono${level ? ' ' + level : ''}`;
+}
+
+function formatDiagnosticsText(d) {
+  const lines = [];
+  const gh = d.network?.github || {};
+  const ping = d.ssh?.ping || {};
+
+  lines.push('=== TERMINATOR PANEL ANDROID DIAGNOSTICS ===');
+  lines.push(`Сформирован: ${d.generatedAt}`);
+  lines.push('');
+  lines.push('[Приложение]');
+  lines.push(`Версия: v${d.app?.version || '1.0.0'} (${d.app?.runtimeMode || 'android'})`);
+  lines.push(`Папка данных: ${d.app?.dataDir || '?'}`);
+  lines.push(`Локальный порт: ${d.app?.port || '?'} | Аптайм: ${d.app?.uptimeSec ?? 0} сек | JVM RAM: ${d.app?.usedMemMb ?? 0}/${d.app?.maxMemMb ?? 0} MB`);
+  lines.push('');
+  lines.push('[Устройство Android]');
+  lines.push(`Система: ${d.system?.platform || '?'}`);
+  lines.push(`Устройство: ${d.system?.device || '?'} (${d.system?.abi || '?'})`);
+  lines.push(`Часовой пояс: ${d.system?.timezone || '?'}`);
+  lines.push(`SSH-ключи: ${(d.system?.availableKeys || []).join(', ') || 'не найдены'}`);
+  lines.push('');
+  lines.push('[Сеть и GitHub API]');
+  lines.push(`GitHub API: ${gh.ok ? `OK (${gh.status}, ${gh.latencyMs}ms, latest=${gh.latestTag || '—'})` : `FAIL (${gh.error || gh.status || 'err'}, ${gh.latencyMs ?? 0}ms)`}`);
+  lines.push('');
+  lines.push('[SSH и сессии]');
+  lines.push(`Активная вкладка: ${d.ssh?.currentSessionId || 'default'} | Подключён: ${d.ssh?.connected ? 'да' : 'нет'} | Цель: ${d.ssh?.target || '—'}`);
+  if (ping.skipped) lines.push('SSH-пинг: пропущен (нет подключения)');
+  else lines.push(`SSH-пинг: ${ping.ok ? `OK (${ping.latencyMs}ms)` : `FAIL (${ping.error || 'err'}, ${ping.latencyMs ?? 0}ms)`}`);
+  if (d.ssh?.lastError) lines.push(`Последняя ошибка SSH: ${d.ssh.lastError}`);
+  if (d.ssh?.staticInfo) {
+    const si = d.ssh.staticInfo;
+    lines.push(`Сервер: ${si.hostname} | ${si.os} (${si.kernel}) | Docker: ${si.dockerAvailable ? si.dockerVersion : 'нет'}`);
+  }
+  lines.push(`Вкладок устройств: ${state.deviceTabs.length} | Серверов: ${d.counts?.savedServers ?? 0} | Паролей: ${d.counts?.savedPasswords ?? 0}`);
+  lines.push('');
+  lines.push(`[Логи ядра (${(d.logs || []).length})]`);
+  if ((d.logs || []).length === 0) lines.push('  (пусто)');
+  else for (const l of d.logs) lines.push(`  [${l.ts}] [${l.level.toUpperCase()}] [${l.source}] ${l.message}`);
+  lines.push('');
+  lines.push(`[Ошибки интерфейса (${state.clientErrors.length})]`);
+  if (state.clientErrors.length === 0) lines.push('  (ошибок не зафиксировано)');
+  else for (const err of state.clientErrors) lines.push(`  [${err.ts}] [${err.source}] ${err.message}`);
+  return lines.join('\n');
+}
+
+async function runDiagnostics() {
+  const btn = $('#btnRunDiagnostics');
+  const copyBtn = $('#btnCopyDiagnostics');
+  const dlBtn = $('#btnDownloadDiagnostics');
+  btn.disabled = true;
+  btn.textContent = 'Сбор...';
+  setDiagChip('#diagChipGithub', 'Проверка...', 'warn');
+  setDiagChip('#diagChipSsh', state.connected ? 'Пинг...' : 'Не подключено', state.connected ? 'warn' : '');
+
+  try {
+    const res = await api('/api/diagnostics');
+    const d = res.diagnostics;
+    const gh = d.network?.github || {};
+    const ping = d.ssh?.ping || {};
+    const serverErrors = (d.logs || []).filter((l) => l.level === 'error').length;
+    const totalErrors = serverErrors + state.clientErrors.length;
+
+    setDiagChip('#diagChipEnv', `v${d.app?.version || '1.0.0'} (Android)`, 'ok');
+    setDiagChip('#diagChipGithub', gh.ok ? `OK (${gh.latencyMs}ms)` : `Ошибка (${gh.error || '?'})`, gh.ok ? 'ok' : 'bad');
+    if (ping.skipped) setDiagChip('#diagChipSsh', 'Не подключено', 'warn');
+    else setDiagChip('#diagChipSsh', ping.ok ? `OK (${ping.latencyMs}ms)` : `Ошибка (${ping.error || '?'})`, ping.ok ? 'ok' : 'bad');
+    setDiagChip('#diagChipErrors', `Ошибок: ${totalErrors} | Term: ${state.termTabs.length}`, totalErrors > 0 ? 'warn' : 'ok');
+
+    const text = formatDiagnosticsText(d);
+    state.lastDiagReportText = text;
+    $('#diagReportPreview').textContent = text;
+    copyBtn.disabled = false;
+    dlBtn.disabled = false;
+  } catch (err) {
+    setDiagChip('#diagChipEnv', 'Ошибка сбора', 'bad');
+    $('#diagReportPreview').textContent = `Ошибка диагностики: ${err.message}`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Собрать';
+  }
+}
+
+$('#btnRunDiagnostics').addEventListener('click', runDiagnostics);
+$('#btnCopyDiagnostics').addEventListener('click', () => {
+  if (state.lastDiagReportText) copyText(state.lastDiagReportText);
+});
+$('#btnDownloadDiagnostics').addEventListener('click', () => {
+  if (!state.lastDiagReportText) return;
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const fname = `terminator-diagnostics-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}.txt`;
+  saveFileNativeOrBlob(fname, state.lastDiagReportText, 'text/plain;charset=utf-8');
+});
+
+// Init
+applyAppearance();
+populateSiteSelect();
+updateLiveButton();
+fetchStatus();

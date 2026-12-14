@@ -5,3 +5,7 @@ electron/
 data/*.json
 dist/
 *.log
+android/local.properties
+android/.gradle/
+android/app/build/
+android/build/
