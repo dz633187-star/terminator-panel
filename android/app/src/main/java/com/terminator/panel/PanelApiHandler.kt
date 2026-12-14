@@ -24,7 +24,7 @@ class PanelApiHandler(
     private val ssh: SshManager
 ) {
     companion object {
-        const val APP_VERSION = "1.0.0"
+        const val APP_VERSION = "1.0.1"
         const val GITHUB_REPO = "dz633187-star/terminator-panel"
     }
 

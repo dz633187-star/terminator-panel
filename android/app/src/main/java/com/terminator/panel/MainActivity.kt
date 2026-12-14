@@ -132,12 +132,14 @@ class MainActivity : AppCompatActivity() {
         }
         webView = WebView(this).apply {
             setBackgroundColor(Color.parseColor("#121316"))
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = WebView.OVER_SCROLL_NEVER
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 databaseEnabled = true
                 useWideViewPort = true
-                loadWithOverviewMode = true
+                loadWithOverviewMode = false
                 setSupportZoom(false)
                 builtInZoomControls = false
                 displayZoomControls = false

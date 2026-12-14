@@ -988,59 +988,62 @@ function renderDocker() {
 
   const tbody = $('#dockerTableBody');
   if (filtered.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">Контейнеры не найдены</td></tr>';
+    tbody.innerHTML = '<div class="panel empty-state">Контейнеры не найдены</div>';
   } else {
     tbody.innerHTML = filtered
       .map((c) => {
         const isUp = c.state === 'running';
-        const portsShort = c.ports ? c.ports.split(',').slice(0, 2).join(', ') : '—';
+        const portsShort = c.ports ? c.ports.split(',').slice(0, 2).join(', ') : '';
         return `
-        <tr>
-          <td>
-            <div class="c-name">${escapeHtml(c.name)}</div>
-            <div class="c-sub mono">${escapeHtml(c.shortId)}${c.composeProject ? ` · ${escapeHtml(c.composeProject)}` : ''}</div>
-          </td>
-          <td class="mono">${escapeHtml(c.image)}</td>
-          <td>
-            <span class="badge ${isUp ? 'badge-ok' : 'badge-bad'}">${escapeHtml(c.state)}</span>
-            <div class="c-sub">${escapeHtml(c.status)}</div>
-          </td>
-          <td class="mono" style="max-width:170px;word-break:break-word">${escapeHtml(portsShort)}</td>
-          <td class="mono">
-            <div>${escapeHtml(c.cpu)}</div>
-            <div class="c-sub">${escapeHtml(c.mem)}</div>
-          </td>
-          <td>
-            <div class="row-actions">
-              ${
-                isUp
-                  ? `<button type="button" class="btn btn-ghost btn-sm" data-dact="stop" data-id="${escapeHtml(c.id)}">Стоп</button>
-                     <button type="button" class="btn btn-secondary btn-sm" data-dact="restart" data-id="${escapeHtml(c.id)}">Рестарт</button>`
-                  : `<button type="button" class="btn btn-primary btn-sm" data-dact="start" data-id="${escapeHtml(c.id)}">Старт</button>`
-              }
-              <button type="button" class="btn btn-ghost btn-sm" data-dact="logs" data-id="${escapeHtml(c.id)}" data-name="${escapeHtml(c.name)}">Логи</button>
-              ${isUp ? `<button type="button" class="btn btn-ghost btn-sm" data-dact="shell" data-name="${escapeHtml(c.name)}">Shell</button>` : ''}
-              <button type="button" class="btn btn-danger btn-sm" data-dact="rm" data-id="${escapeHtml(c.id)}" data-name="${escapeHtml(c.name)}">Удалить</button>
+        <div class="item-card">
+          <div class="item-card-head">
+            <div class="item-card-main">
+              <div class="item-title">${escapeHtml(c.name)}</div>
+              <div class="c-sub mono">${escapeHtml(c.shortId)}${c.composeProject ? ` · ${escapeHtml(c.composeProject)}` : ''}</div>
             </div>
-          </td>
-        </tr>`;
+            <span class="badge ${isUp ? 'badge-ok' : 'badge-bad'}">${escapeHtml(c.state)}</span>
+          </div>
+          <div class="item-kv-list">
+            <div class="item-kv"><span class="item-kv-label">Образ</span><span class="item-kv-val mono">${escapeHtml(c.image)}</span></div>
+            <div class="item-kv"><span class="item-kv-label">Статус</span><span class="item-kv-val">${escapeHtml(c.status)}</span></div>
+            <div class="item-kv"><span class="item-kv-label">CPU / RAM</span><span class="item-kv-val mono">${escapeHtml(c.cpu)} · ${escapeHtml(c.mem)}</span></div>
+            ${portsShort ? `<div class="item-kv"><span class="item-kv-label">Порты</span><span class="item-kv-val mono wrap-anywhere">${escapeHtml(portsShort)}</span></div>` : ''}
+          </div>
+          <div class="item-actions">
+            ${
+              isUp
+                ? `<button type="button" class="btn btn-ghost btn-sm" data-dact="stop" data-id="${escapeHtml(c.id)}">Стоп</button>
+                   <button type="button" class="btn btn-secondary btn-sm" data-dact="restart" data-id="${escapeHtml(c.id)}">Рестарт</button>`
+                : `<button type="button" class="btn btn-primary btn-sm" data-dact="start" data-id="${escapeHtml(c.id)}">Старт</button>`
+            }
+            <button type="button" class="btn btn-ghost btn-sm" data-dact="logs" data-id="${escapeHtml(c.id)}" data-name="${escapeHtml(c.name)}">Логи</button>
+            ${isUp ? `<button type="button" class="btn btn-ghost btn-sm" data-dact="shell" data-name="${escapeHtml(c.name)}">Shell</button>` : ''}
+            <button type="button" class="btn btn-danger btn-sm" data-dact="rm" data-id="${escapeHtml(c.id)}" data-name="${escapeHtml(c.name)}">Удалить</button>
+          </div>
+        </div>`;
       })
       .join('');
   }
 
   $('#imagesTableBody').innerHTML =
     state.images.length === 0
-      ? '<tr><td colspan="5" class="empty-cell">Образы не найдены</td></tr>'
+      ? '<div class="panel empty-state">Образы не найдены</div>'
       : state.images
           .map(
             (img) => `
-          <tr>
-            <td class="mono">${escapeHtml(img.repository)}</td>
-            <td><span class="badge">${escapeHtml(img.tag)}</span></td>
-            <td class="mono">${escapeHtml(img.id)}</td>
-            <td class="mono">${escapeHtml(img.size)}</td>
-            <td>${escapeHtml(img.created)}</td>
-          </tr>`
+          <div class="item-card">
+            <div class="item-card-head">
+              <div class="item-card-main">
+                <div class="item-title mono">${escapeHtml(img.repository)}</div>
+              </div>
+              <span class="badge">${escapeHtml(img.tag)}</span>
+            </div>
+            <div class="item-meta-pills mono">
+              <span class="badge">${escapeHtml(img.id)}</span>
+              <span class="badge">${escapeHtml(img.size)}</span>
+              <span class="badge">${escapeHtml(img.created)}</span>
+            </div>
+          </div>`
           )
           .join('');
 
@@ -1070,29 +1073,32 @@ function renderComposeStacks() {
   const stacks = [...stacksMap.values()];
   const tbody = $('#composeTableBody');
   if (stacks.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="4" class="empty-cell">Compose-стеки не обнаружены</td></tr>';
+    tbody.innerHTML = '<div class="panel empty-state">Compose-стеки не обнаружены</div>';
     return;
   }
   tbody.innerHTML = stacks
     .map((st) => {
       const running = st.containers.filter((c) => c.state === 'running').length;
+      const allUp = running === st.containers.length && st.containers.length > 0;
       return `
-      <tr>
-        <td>
-          <div class="c-name">${escapeHtml(st.project)}</div>
-          <div class="c-sub mono">${running} / ${st.containers.length} запущено</div>
-        </td>
-        <td class="mono">${escapeHtml(st.workDir || '—')}</td>
-        <td class="mono">${st.containers.map((c) => escapeHtml(c.composeService || c.name)).join(', ')}</td>
-        <td>
-          <div class="row-actions">
-            <button type="button" class="btn btn-primary btn-sm" data-compose-action="up" data-project="${escapeHtml(st.project)}" data-workdir="${escapeHtml(st.workDir)}">Up</button>
-            <button type="button" class="btn btn-secondary btn-sm" data-compose-action="restart" data-project="${escapeHtml(st.project)}" data-workdir="${escapeHtml(st.workDir)}">Рестарт</button>
-            <button type="button" class="btn btn-secondary btn-sm" data-compose-action="pull" data-project="${escapeHtml(st.project)}" data-workdir="${escapeHtml(st.workDir)}">Pull</button>
-            <button type="button" class="btn btn-danger btn-sm" data-compose-action="down" data-project="${escapeHtml(st.project)}" data-workdir="${escapeHtml(st.workDir)}">Down</button>
+      <div class="item-card">
+        <div class="item-card-head">
+          <div class="item-card-main">
+            <div class="item-title">${escapeHtml(st.project)}</div>
           </div>
-        </td>
-      </tr>`;
+          <span class="badge ${allUp ? 'badge-ok' : 'badge-amber'}">${running} / ${st.containers.length}</span>
+        </div>
+        <div class="item-kv-list">
+          <div class="item-kv"><span class="item-kv-label">Папка</span><span class="item-kv-val mono wrap-anywhere">${escapeHtml(st.workDir || '—')}</span></div>
+          <div class="item-kv"><span class="item-kv-label">Сервисы</span><span class="item-kv-val mono">${st.containers.map((c) => escapeHtml(c.composeService || c.name)).join(', ')}</span></div>
+        </div>
+        <div class="item-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-compose-action="up" data-project="${escapeHtml(st.project)}" data-workdir="${escapeHtml(st.workDir)}">Up</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-compose-action="restart" data-project="${escapeHtml(st.project)}" data-workdir="${escapeHtml(st.workDir)}">Рестарт</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-compose-action="pull" data-project="${escapeHtml(st.project)}" data-workdir="${escapeHtml(st.workDir)}">Pull</button>
+          <button type="button" class="btn btn-danger btn-sm" data-compose-action="down" data-project="${escapeHtml(st.project)}" data-workdir="${escapeHtml(st.workDir)}">Down</button>
+        </div>
+      </div>`;
     })
     .join('');
 }
@@ -1241,7 +1247,7 @@ function createTerminalTab(title, initialCmd = '') {
   const term = new window.Terminal({
     cursorBlink: true,
     scrollback: 2500,
-    fontSize: 12.5,
+    fontSize: window.innerWidth < 440 ? 11.5 : 12.5,
     fontFamily: "'JetBrains Mono', monospace",
     theme: {
       background: '#0d0e11',
@@ -1601,7 +1607,7 @@ async function loadSftpDir(dirPath) {
 function renderSftp() {
   const tbody = $('#sftpTableBody');
   if (state.sftpItems.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="4" class="empty-cell">Папка пуста</td></tr>';
+    tbody.innerHTML = '<div class="panel empty-state">Папка пуста</div>';
     return;
   }
   tbody.innerHTML = state.sftpItems
@@ -1609,28 +1615,27 @@ function renderSftp() {
       const fullPath = (state.sftpPath === '/' ? '' : state.sftpPath) + '/' + item.name;
       const isDir = item.type === 'dir';
       return `
-      <tr>
-        <td class="mono">
+      <div class="item-card sftp-card">
+        <div class="item-card-head">
+          <div class="item-card-main">
+            ${
+              isDir
+                ? `<button type="button" class="btn-link mono item-title wrap-anywhere" data-sftp-action="dir" data-path="${escapeHtml(fullPath)}">📁 ${escapeHtml(item.name)}</button>`
+                : `<div class="item-title mono wrap-anywhere">📄 ${escapeHtml(item.name)}</div>`
+            }
+          </div>
+          <span class="badge mono">${isDir ? 'папка' : formatBytes(item.size)}</span>
+        </div>
+        <div class="item-actions">
           ${
             isDir
-              ? `<button type="button" class="btn-link mono" data-sftp-action="dir" data-path="${escapeHtml(fullPath)}">📁 ${escapeHtml(item.name)}</button>`
-              : `<span>📄 ${escapeHtml(item.name)}</span>`
+              ? `<button type="button" class="btn btn-secondary btn-sm" data-sftp-action="dir" data-path="${escapeHtml(fullPath)}">Открыть</button>`
+              : `<button type="button" class="btn btn-secondary btn-sm" data-sftp-action="edit" data-path="${escapeHtml(fullPath)}">Редактор</button>
+                 <button type="button" class="btn btn-ghost btn-sm" data-sftp-action="download" data-path="${escapeHtml(fullPath)}">Скачать</button>`
           }
-        </td>
-        <td><span class="badge">${escapeHtml(item.type)}</span></td>
-        <td class="mono">${isDir ? '—' : formatBytes(item.size)}</td>
-        <td>
-          <div class="row-actions">
-            ${
-              !isDir
-                ? `<button type="button" class="btn btn-secondary btn-sm" data-sftp-action="edit" data-path="${escapeHtml(fullPath)}">Редактор</button>
-                   <button type="button" class="btn btn-ghost btn-sm" data-sftp-action="download" data-path="${escapeHtml(fullPath)}">Скачать</button>`
-                : ''
-            }
-            <button type="button" class="btn btn-danger btn-sm" data-sftp-action="delete" data-path="${escapeHtml(fullPath)}" data-type="${escapeHtml(item.type)}" data-name="${escapeHtml(item.name)}">Удалить</button>
-          </div>
-        </td>
-      </tr>`;
+          <button type="button" class="btn btn-danger btn-sm" data-sftp-action="delete" data-path="${escapeHtml(fullPath)}" data-type="${escapeHtml(item.type)}" data-name="${escapeHtml(item.name)}">Удалить</button>
+        </div>
+      </div>`;
     })
     .join('');
 }
@@ -1730,7 +1735,7 @@ function renderServices() {
 
   const tbody = $('#servicesTableBody');
   if (filtered.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="4" class="empty-cell">Службы не найдены</td></tr>';
+    tbody.innerHTML = '<div class="panel empty-state">Службы не найдены</div>';
     return;
   }
   tbody.innerHTML = filtered
@@ -1738,21 +1743,23 @@ function renderServices() {
       const isOk = s.active === 'active';
       const isFail = s.active === 'failed';
       return `
-      <tr>
-        <td class="mono c-name">${escapeHtml(s.unit)}</td>
-        <td><span class="badge ${isOk ? 'badge-ok' : isFail ? 'badge-bad' : ''}">${escapeHtml(s.active)} (${escapeHtml(s.sub)})</span></td>
-        <td>${escapeHtml(s.description)}</td>
-        <td>
-          <div class="row-actions">
-            ${
-              isOk
-                ? `<button type="button" class="btn btn-secondary btn-sm" data-svc-action="restart" data-unit="${escapeHtml(s.unit)}">Рестарт</button>
-                   <button type="button" class="btn btn-ghost btn-sm" data-svc-action="stop" data-unit="${escapeHtml(s.unit)}">Стоп</button>`
-                : `<button type="button" class="btn btn-primary btn-sm" data-svc-action="start" data-unit="${escapeHtml(s.unit)}">Старт</button>`
-            }
+      <div class="item-card">
+        <div class="item-card-head">
+          <div class="item-card-main">
+            <div class="item-title mono">${escapeHtml(s.unit)}</div>
           </div>
-        </td>
-      </tr>`;
+          <span class="badge ${isOk ? 'badge-ok' : isFail ? 'badge-bad' : ''}">${escapeHtml(s.active)} (${escapeHtml(s.sub)})</span>
+        </div>
+        ${s.description ? `<div class="c-desc">${escapeHtml(s.description)}</div>` : ''}
+        <div class="item-actions">
+          ${
+            isOk
+              ? `<button type="button" class="btn btn-secondary btn-sm" data-svc-action="restart" data-unit="${escapeHtml(s.unit)}">Рестарт</button>
+                 <button type="button" class="btn btn-ghost btn-sm" data-svc-action="stop" data-unit="${escapeHtml(s.unit)}">Стоп</button>`
+              : `<button type="button" class="btn btn-primary btn-sm" data-svc-action="start" data-unit="${escapeHtml(s.unit)}">Старт</button>`
+          }
+        </div>
+      </div>`;
     })
     .join('');
 }
@@ -1853,7 +1860,7 @@ function renderPasswords() {
 
   const tbody = $('#passTableBody');
   if (filtered.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="5" class="empty-cell">Сохранённых паролей не найдено</td></tr>';
+    tbody.innerHTML = '<div class="panel empty-state">Сохранённых паролей не найдено</div>';
     return;
   }
 
@@ -1861,27 +1868,31 @@ function renderPasswords() {
     .map((p) => {
       const shown = state.revealedPasswords.has(p.id);
       return `
-      <tr>
-        <td>
-          <div class="c-name">${escapeHtml(p.siteName)}</div>
-          ${p.siteUrl ? `<a class="site-url mono" href="${escapeHtml(p.siteUrl)}" target="_blank" rel="noopener">${escapeHtml(p.siteUrl)}</a>` : ''}
-        </td>
-        <td class="mono">
-          <span>${escapeHtml(p.username)}</span>
-          <button type="button" class="btn btn-ghost btn-sm" style="margin-left:4px" data-pass-action="copy-user" data-id="${escapeHtml(p.id)}">Копир.</button>
-        </td>
-        <td class="mono">
-          <span>${shown ? escapeHtml(p.password) : '••••••••'}</span>
-          <button type="button" class="btn btn-ghost btn-sm" style="margin-left:4px" data-pass-action="toggle" data-id="${escapeHtml(p.id)}">${shown ? 'Скрыть' : 'Показ.'}</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-pass-action="copy-pass" data-id="${escapeHtml(p.id)}">Копир.</button>
-        </td>
-        <td>${escapeHtml(p.note || '—')}</td>
-        <td>
-          <div class="row-actions">
-            <button type="button" class="btn btn-danger btn-sm" data-pass-action="delete" data-id="${escapeHtml(p.id)}">Удалить</button>
+      <div class="item-card pass-card">
+        <div class="item-card-head">
+          <div class="item-card-main">
+            <div class="item-title">${escapeHtml(p.siteName)}</div>
+            ${p.siteUrl ? `<a class="site-url mono" href="${escapeHtml(p.siteUrl)}" target="_blank" rel="noopener">${escapeHtml(p.siteUrl)}</a>` : ''}
           </div>
-        </td>
-      </tr>`;
+          <button type="button" class="btn btn-danger btn-sm" data-pass-action="delete" data-id="${escapeHtml(p.id)}">Удалить</button>
+        </div>
+        <div class="pass-cred-row">
+          <span class="pass-cred-label">Логин</span>
+          <span class="pass-val mono">${escapeHtml(p.username)}</span>
+          <div class="pass-cred-actions">
+            <button type="button" class="btn btn-ghost btn-sm" data-pass-action="copy-user" data-id="${escapeHtml(p.id)}">Копир.</button>
+          </div>
+        </div>
+        <div class="pass-cred-row">
+          <span class="pass-cred-label">Пароль</span>
+          <span class="pass-val mono">${shown ? escapeHtml(p.password) : '••••••••'}</span>
+          <div class="pass-cred-actions">
+            <button type="button" class="btn btn-ghost btn-sm" data-pass-action="toggle" data-id="${escapeHtml(p.id)}">${shown ? 'Скрыть' : 'Показ.'}</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-pass-action="copy-pass" data-id="${escapeHtml(p.id)}">Копир.</button>
+          </div>
+        </div>
+        ${p.note ? `<div class="c-desc">${escapeHtml(p.note)}</div>` : ''}
+      </div>`;
     })
     .join('');
 }
@@ -2063,7 +2074,7 @@ function formatDiagnosticsText(d) {
   lines.push(`Сформирован: ${d.generatedAt}`);
   lines.push('');
   lines.push('[Приложение]');
-  lines.push(`Версия: v${d.app?.version || '1.0.0'} (${d.app?.runtimeMode || 'android'})`);
+  lines.push(`Версия: v${d.app?.version || '1.0.1'} (${d.app?.runtimeMode || 'android'})`);
   lines.push(`Папка данных: ${d.app?.dataDir || '?'}`);
   lines.push(`Локальный порт: ${d.app?.port || '?'} | Аптайм: ${d.app?.uptimeSec ?? 0} сек | JVM RAM: ${d.app?.usedMemMb ?? 0}/${d.app?.maxMemMb ?? 0} MB`);
   lines.push('');
@@ -2114,7 +2125,7 @@ async function runDiagnostics() {
     const serverErrors = (d.logs || []).filter((l) => l.level === 'error').length;
     const totalErrors = serverErrors + state.clientErrors.length;
 
-    setDiagChip('#diagChipEnv', `v${d.app?.version || '1.0.0'} (Android)`, 'ok');
+    setDiagChip('#diagChipEnv', `v${d.app?.version || '1.0.1'} (Android)`, 'ok');
     setDiagChip('#diagChipGithub', gh.ok ? `OK (${gh.latencyMs}ms)` : `Ошибка (${gh.error || '?'})`, gh.ok ? 'ok' : 'bad');
     if (ping.skipped) setDiagChip('#diagChipSsh', 'Не подключено', 'warn');
     else setDiagChip('#diagChipSsh', ping.ok ? `OK (${ping.latencyMs}ms)` : `Ошибка (${ping.error || '?'})`, ping.ok ? 'ok' : 'bad');

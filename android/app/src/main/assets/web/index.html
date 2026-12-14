@@ -151,7 +151,7 @@
 
         <div class="toolbar">
           <input type="search" class="input search-input" id="sitesSearch" placeholder="Поиск по домену, порту..." />
-          <div class="filter-pills scrollable-pills" id="sitesFilter">
+          <div class="filter-pills wrap-pills" id="sitesFilter">
             <button type="button" class="pill active" data-source="all">Все</button>
             <button type="button" class="pill" data-source="nginx">Nginx</button>
             <button type="button" class="pill" data-source="caddy">Caddy</button>
@@ -177,12 +177,12 @@
         </div>
 
         <div class="toolbar">
-          <div class="filter-pills" id="dockerTabSwitch">
+          <div class="filter-pills segmented-3" id="dockerTabSwitch">
             <button type="button" class="pill active" data-dtab="containers">Контейнеры</button>
             <button type="button" class="pill" data-dtab="compose">Стеки</button>
             <button type="button" class="pill" data-dtab="images">Образы</button>
           </div>
-          <div class="filter-pills" id="dockerStateFilter">
+          <div class="filter-pills segmented-3" id="dockerStateFilter">
             <button type="button" class="pill active" data-state="all">Все</button>
             <button type="button" class="pill" data-state="running">Запущ.</button>
             <button type="button" class="pill" data-state="stopped">Остан.</button>
@@ -190,51 +190,18 @@
           <input type="search" class="input search-input" id="dockerSearch" placeholder="Поиск контейнера или образа..." />
         </div>
 
-        <div class="panel table-wrap" id="dockerContainersWrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Контейнер</th>
-                <th>Образ</th>
-                <th>Статус</th>
-                <th>Порты</th>
-                <th>CPU / RAM</th>
-                <th class="th-actions">Действия</th>
-              </tr>
-            </thead>
-            <tbody id="dockerTableBody">
-              <tr><td colspan="6" class="empty-cell">Подключитесь к серверу или включите Демо-режим</td></tr>
-            </tbody>
-          </table>
+        <div class="card-list" id="dockerContainersWrap">
+          <div class="card-list-inner" id="dockerTableBody">
+            <div class="panel empty-state">Подключитесь к серверу или включите Демо-режим</div>
+          </div>
         </div>
 
-        <div class="panel table-wrap hidden" id="dockerComposeWrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Стек (Compose)</th>
-                <th>Папка</th>
-                <th>Сервисы</th>
-                <th class="th-actions">Управление</th>
-              </tr>
-            </thead>
-            <tbody id="composeTableBody"></tbody>
-          </table>
+        <div class="card-list hidden" id="dockerComposeWrap">
+          <div class="card-list-inner" id="composeTableBody"></div>
         </div>
 
-        <div class="panel table-wrap hidden" id="dockerImagesWrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Репозиторий</th>
-                <th>Тег</th>
-                <th>ID</th>
-                <th>Размер</th>
-                <th>Создан</th>
-              </tr>
-            </thead>
-            <tbody id="imagesTableBody"></tbody>
-          </table>
+        <div class="card-list hidden" id="dockerImagesWrap">
+          <div class="card-list-inner" id="imagesTableBody"></div>
         </div>
       </section>
 
@@ -245,7 +212,7 @@
             <div class="term-tabs" id="termTabs"></div>
             <button type="button" class="btn btn-secondary btn-sm" id="btnNewTermTab">+ Вкладка</button>
           </div>
-          <div class="quick-cmds scrollable-pills">
+          <div class="quick-cmds wrap-cmds">
             <button type="button" class="btn-chip mono" data-cmd="htop">htop</button>
             <button type="button" class="btn-chip mono" data-cmd="docker ps">docker ps</button>
             <button type="button" class="btn-chip mono" data-cmd="df -h">df -h</button>
@@ -279,7 +246,7 @@
             <h1>Файлы (SFTP)</h1>
             <p class="subtitle">Просмотр, скачивание и редактирование файлов</p>
           </div>
-          <div style="display:flex;gap:6px">
+          <div class="header-actions">
             <button type="button" class="btn btn-secondary btn-sm" id="btnSftpNewFolder">+ Папка</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btnSftpRefresh">↻</button>
           </div>
@@ -291,7 +258,7 @@
             <input type="text" class="input mono" id="sftpPathInput" value="/" />
             <button type="button" class="btn btn-secondary btn-sm" id="btnSftpGo">Перейти</button>
           </div>
-          <div class="quick-cmds scrollable-pills">
+          <div class="quick-cmds wrap-cmds">
             <button type="button" class="btn-chip mono sftp-bm" data-path="">~</button>
             <button type="button" class="btn-chip mono sftp-bm" data-path="/etc/nginx">/etc/nginx</button>
             <button type="button" class="btn-chip mono sftp-bm" data-path="/etc/caddy">/etc/caddy</button>
@@ -300,20 +267,8 @@
           </div>
         </div>
 
-        <div class="panel table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Имя</th>
-                <th>Тип</th>
-                <th>Размер</th>
-                <th class="th-actions">Действия</th>
-              </tr>
-            </thead>
-            <tbody id="sftpTableBody">
-              <tr><td colspan="4" class="empty-cell">Подключитесь к серверу</td></tr>
-            </tbody>
-          </table>
+        <div class="card-list-inner" id="sftpTableBody">
+          <div class="panel empty-state">Подключитесь к серверу</div>
         </div>
       </section>
 
@@ -329,27 +284,15 @@
 
         <div class="toolbar">
           <input type="search" class="input search-input" id="servicesSearch" placeholder="Поиск службы (nginx, docker, ssh...)" />
-          <div class="filter-pills" id="servicesFilter">
+          <div class="filter-pills segmented-3" id="servicesFilter">
             <button type="button" class="pill active" data-sfilter="all">Все</button>
             <button type="button" class="pill" data-sfilter="active">Активные</button>
             <button type="button" class="pill" data-sfilter="failed">С ошибкой</button>
           </div>
         </div>
 
-        <div class="panel table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Служба</th>
-                <th>Статус</th>
-                <th>Описание</th>
-                <th class="th-actions">Действия</th>
-              </tr>
-            </thead>
-            <tbody id="servicesTableBody">
-              <tr><td colspan="4" class="empty-cell">Подключитесь к серверу</td></tr>
-            </tbody>
-          </table>
+        <div class="card-list-inner" id="servicesTableBody">
+          <div class="panel empty-state">Подключитесь к серверу</div>
         </div>
       </section>
 
@@ -397,21 +340,8 @@
           <input type="search" class="input search-input" id="passSearch" placeholder="Поиск по сайту, логину..." />
         </div>
 
-        <div class="panel table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Сайт</th>
-                <th>Логин</th>
-                <th>Пароль</th>
-                <th>Заметка</th>
-                <th class="th-actions">Действия</th>
-              </tr>
-            </thead>
-            <tbody id="passTableBody">
-              <tr><td colspan="5" class="empty-cell">Сохранённых паролей пока нет</td></tr>
-            </tbody>
-          </table>
+        <div class="card-list-inner" id="passTableBody">
+          <div class="panel empty-state">Сохранённых паролей пока нет</div>
         </div>
       </section>
 
@@ -488,11 +418,11 @@
                 <input type="file" id="inpImportServers" accept=".json,application/json" class="hidden" />
               </div>
             </div>
-            <div class="meta-row"><span>Версия Android</span><span class="mono" id="setVersionLabel">v1.0.0</span></div>
+            <div class="meta-row"><span>Версия Android</span><span class="mono" id="setVersionLabel">v1.0.1</span></div>
           </div>
 
           <div class="panel settings-card settings-card-wide">
-            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap">
+            <div class="diag-head-row" style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap">
               <div>
                 <h2>Диагностика для техподдержки</h2>
                 <p class="subtitle">Система, GitHub API, пинг SSH и журнал ошибок (без паролей)</p>
@@ -583,7 +513,7 @@
         <div class="meta-row"><span>ОС</span><span class="mono" id="railOs">—</span></div>
         <div class="meta-row"><span>Ядро</span><span class="mono" id="railKernel">—</span></div>
         <div class="meta-row"><span>Load</span><span class="mono" id="railLoad">—</span></div>
-        <div class="meta-row"><span>Версия</span><span class="mono" id="railVersion">v1.0.0</span></div>
+        <div class="meta-row"><span>Версия</span><span class="mono" id="railVersion">v1.0.1</span></div>
       </div>
     </div>
   </div>
