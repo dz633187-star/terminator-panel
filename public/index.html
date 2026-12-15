@@ -121,6 +121,10 @@
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2a4 4 0 0 1 4 4v2h2a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2V6a4 4 0 0 1 4-4z"/><circle cx="9" cy="14" r="1"/><circle cx="15" cy="14" r="1"/></svg>
             <span>AI Агент</span>
           </button>
+          <button class="nav-item" data-view="wol">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+            <span>Wake-on-LAN</span>
+          </button>
           <button class="nav-item" data-view="settings">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
             <span>Настройки</span>
@@ -132,7 +136,7 @@
             <div class="meta-row"><span>ОС</span><span class="mono" id="railOs">—</span></div>
             <div class="meta-row"><span>Ядро</span><span class="mono" id="railKernel">—</span></div>
             <div class="meta-row"><span>Load</span><span class="mono" id="railLoad">—</span></div>
-            <div class="meta-row"><span>Версия</span><span class="mono" id="railVersion">v1.4.9</span></div>
+            <div class="meta-row"><span>Версия</span><span class="mono" id="railVersion">v1.5.0</span></div>
           </div>
         </div>
       </aside>
@@ -478,6 +482,70 @@
           </div>
         </section>
 
+        <!-- View: Wake-on-LAN -->
+        <section class="view" id="view-wol">
+          <div class="view-header">
+            <div>
+              <h1>Wake-on-LAN</h1>
+              <p class="subtitle">Пробуждение серверов по локальной сети и настройка MAC-адресов</p>
+            </div>
+          </div>
+
+          <div class="settings-grid wol-grid">
+            <div class="panel settings-card">
+              <h2>Режим определения MAC</h2>
+              <div class="filter-pills" id="wolModeSwitch">
+                <button type="button" class="pill active" data-wol-mode="auto">Автоматический</button>
+                <button type="button" class="pill" data-wol-mode="manual">Ручной ввод</button>
+              </div>
+              <p class="subtitle" id="wolModeHint">При подключении по SSH панель автоматически определяет физический MAC-адрес сервера и сохраняет его в карточку сервера.</p>
+            </div>
+
+            <div class="panel settings-card">
+              <h2>Ручной ввод и пробуждение</h2>
+              <form id="wolManualForm" class="wol-form">
+                <label class="field">
+                  <span>Сервер</span>
+                  <select class="input mono" id="wolServerSelect"></select>
+                </label>
+                <label class="field">
+                  <span>MAC-адрес</span>
+                  <div class="input-group">
+                    <input type="text" class="input mono" id="wolMacInput" placeholder="AA:BB:CC:DD:EE:FF" />
+                    <button type="button" class="btn btn-secondary btn-sm" id="btnWolDetectForSelected">Определить MAC</button>
+                  </div>
+                </label>
+                <div class="form-row-2">
+                  <label class="field">
+                    <span>Broadcast IP (необязательно)</span>
+                    <input type="text" class="input mono" id="wolBroadcastInput" placeholder="Авто (подсеть / 255.255.255.255)" />
+                  </label>
+                  <label class="field">
+                    <span>Порт</span>
+                    <input type="number" class="input mono" id="wolPortInput" value="9" min="1" max="65535" />
+                  </label>
+                </div>
+                <div class="wol-form-actions">
+                  <button type="button" class="btn btn-secondary" id="btnWolSaveMac">Сохранить MAC к серверу</button>
+                  <button type="submit" class="btn btn-primary" id="btnWolSendManual">⚡ Разбудить</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="panel settings-card settings-card-wide">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+                <div>
+                  <h2>Сохранённые серверы (WoL)</h2>
+                  <p class="subtitle">Быстрое пробуждение и управление привязанными MAC-адресами</p>
+                </div>
+              </div>
+              <div class="wol-servers-list" id="wolServersList">
+                <div class="empty-inline">Нет сохранённых серверов</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <!-- View: Settings -->
         <section class="view" id="view-settings">
           <div class="view-header">
@@ -557,7 +625,7 @@
 
             <div class="panel settings-card">
               <h2>О программе и обновления</h2>
-              <div class="meta-row"><span>Текущая версия</span><span class="mono" id="setVersionLabel">v1.4.9</span></div>
+              <div class="meta-row"><span>Текущая версия</span><span class="mono" id="setVersionLabel">v1.5.0</span></div>
               <div class="meta-row"><span>Репозиторий</span><a class="site-url mono" href="https://github.com/dz633187-star/terminator-panel" target="_blank" rel="noopener">GitHub</a></div>
               <div class="key-hint mono" id="setUpdateStatus">Нажмите «Проверить обновления»</div>
               <div class="hidden" id="updateProgressWrap" style="display:flex;flex-direction:column;gap:6px">
@@ -777,18 +845,10 @@
           <span>Пароль SSH (оставьте пустым, если вход по ключу)</span>
           <input type="password" class="input" id="inpPass" placeholder="••••••••" autocomplete="current-password" />
         </label>
-        <label class="field">
-          <span>MAC-адрес для Wake-on-LAN (определяется автоматически при SSH-входе)</span>
-          <div class="input-group">
-            <input type="text" class="input mono" id="inpMac" placeholder="AA:BB:CC:DD:EE:FF" />
-            <button type="button" class="btn btn-secondary btn-sm" id="btnDetectMac" title="Вытянуть MAC-адрес сервера по SSH или ARP">Определить</button>
-          </div>
-        </label>
         <div class="key-hint mono" id="keyHint">Проверка локальных SSH-ключей...</div>
         <div class="error-box hidden" id="connectError"></div>
         <div class="modal-foot">
           <button type="button" class="btn btn-ghost" id="btnDisconnect" style="display:none">Отключиться</button>
-          <button type="button" class="btn btn-secondary" id="btnWakeModal" title="Отправить Wake-on-LAN пакет на указанный MAC">⚡ Разбудить</button>
           <button type="button" class="btn btn-secondary" id="btnSaveServer">Сохранить</button>
           <button type="button" class="btn btn-secondary" id="btnInstallSshKey" title="Создать ключ и прописать на сервер для автовхода">Установить ключ</button>
           <button type="submit" class="btn btn-primary" id="btnDoConnect">Подключиться</button>

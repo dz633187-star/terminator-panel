@@ -17,6 +17,7 @@ const state = {
   autoConnect: true,
   theme: 'dark',
   accentColor: '#F59E0B',
+  wolAutoDetect: true,
   telemetryTimer: null,
   telemetryBusy: false,
   lastNet: null,
@@ -121,31 +122,101 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
-function markDisconnected(reason = '') {
-  const wasConnected = state.connected;
-  state.connected = false;
-  const tab = state.deviceTabs.find((t) => t.id === state.activeDeviceTabId);
-  if (tab) tab.connected = false;
-  stopLivePolling();
-  updateConnectionUI();
+function getDeviceTab(tabId = state.activeDeviceTabId) {
+  return state.deviceTabs.find((t) => t.id === tabId) || null;
+}
+
+function createDeviceTab(raw = {}) {
+  const username = raw.username || '';
+  return {
+    id: raw.id || `dev-${++state.deviceTabCounter}`,
+    serverId: raw.serverId || null,
+    title: raw.title || raw.name || (raw.host ? `${username}@${raw.host}` : 'Новая вкладка'),
+    host: raw.host || '',
+    port: Number(raw.port) || 22,
+    username,
+    password: raw.password || '',
+    mac: raw.mac || '',
+    connected: Boolean(raw.connected),
+    connecting: Boolean(raw.connecting),
+    telemetry: raw.telemetry || null,
+    sites: raw.sites || [],
+    siteChecks: raw.siteChecks || {},
+    containers: raw.containers || [],
+    images: raw.images || [],
+    services: raw.services || [],
+    sftpPath: raw.sftpPath || (username ? `/home/${username}` : '/'),
+    sftpItems: raw.sftpItems || [],
+    history: raw.history || { cpu: [], ram: [], gpu: [], net: [] },
+    lastNet: raw.lastNet || null,
+    activeTermId: raw.activeTermId || null,
+    lastRefreshAt: raw.lastRefreshAt || 0,
+    refreshInFlight: null,
+    connectInFlight: null,
+    telemetryBusy: false,
+  };
+}
+
+function recordTabTelemetrySample(tab, t) {
+  if (!tab || !t) return;
+  if (!tab.history) tab.history = { cpu: [], ram: [], gpu: [], net: [] };
+  const ramPct = t.memTotalMb ? Math.round((t.memUsedMb / t.memTotalMb) * 100) : 0;
+  let rxRate = 0;
+  let txRate = 0;
+  const now = Date.now();
+  if (t.netRxBytes !== undefined && tab.lastNet) {
+    const dt = Math.max(0.5, (now - tab.lastNet.ts) / 1000);
+    rxRate = Math.max(0, (t.netRxBytes - tab.lastNet.rx) / dt);
+    txRate = Math.max(0, (t.netTxBytes - tab.lastNet.tx) / dt);
+  }
+  t._rxRate = rxRate;
+  t._txRate = txRate;
+  if (t.netRxBytes !== undefined) {
+    tab.lastNet = { rx: t.netRxBytes, tx: t.netTxBytes, ts: now };
+  }
+  const pushArr = (arr, v) => {
+    arr.push(v);
+    if (arr.length > 30) arr.shift();
+  };
+  pushArr(tab.history.cpu, t.cpuPercent);
+  pushArr(tab.history.ram, ramPct);
+  pushArr(tab.history.gpu, t.gpu?.available ? t.gpu.utilPercent : 0);
+  pushArr(tab.history.net, Math.round((rxRate + txRate) / 1024));
+}
+
+function markDisconnected(reason = '', targetSessionId = state.activeDeviceTabId) {
+  const tab = getDeviceTab(targetSessionId);
+  const wasConnected = tab ? Boolean(tab.connected) : (targetSessionId === state.activeDeviceTabId && state.connected);
+  if (tab) {
+    tab.connected = false;
+    tab.connecting = false;
+  }
+  if (targetSessionId === state.activeDeviceTabId) {
+    state.connected = false;
+    stopLivePolling();
+    updateConnectionUI();
+    if (wasConnected && reason) toast(reason, 'err');
+  }
   renderDeviceTabs();
-  if (wasConnected && reason) toast(reason, 'err');
+  renderWolView();
 }
 
 async function api(url, opts = {}) {
+  const { sessionId: explicitSessionId, ...fetchOpts } = opts;
+  const reqSessionId = explicitSessionId || state.activeDeviceTabId || 'default';
   const headers = {
     'Content-Type': 'application/json',
-    'X-Session-Id': state.activeDeviceTabId || 'default',
-    ...(opts.headers || {}),
+    'X-Session-Id': reqSessionId,
+    ...(fetchOpts.headers || {}),
   };
   const res = await fetch(url, {
-    ...opts,
+    ...fetchOpts,
     headers,
   });
   const data = await res.json();
   if (!res.ok || data.ok === false) {
     if (res.status === 401 || data.code === 'NOT_CONNECTED') {
-      markDisconnected(state.connected ? 'SSH-соединение разорвано' : '');
+      markDisconnected('SSH-соединение разорвано', reqSessionId);
     }
     const err = new Error(data.error || `HTTP ${res.status}`);
     err.code = data.code;
@@ -209,10 +280,13 @@ function switchView(viewName) {
     }
   }
   if (viewName === 'files' && state.connected && state.sftpItems.length === 0) {
-    loadSftpDir('');
+    loadSftpDir(state.sftpPath || '');
   }
   if (viewName === 'services' && state.connected && state.services.length === 0) {
     loadServices();
+  }
+  if (viewName === 'wol') {
+    renderWolView();
   }
 }
 
@@ -296,7 +370,9 @@ async function loadAppSettings() {
     if (s.accentColor) state.accentColor = s.accentColor;
     if (s.pollIntervalMs) state.pollIntervalMs = Number(s.pollIntervalMs) || 2000;
     if (typeof s.autoConnect === 'boolean') state.autoConnect = s.autoConnect;
+    if (typeof s.wolAutoDetect === 'boolean') state.wolAutoDetect = s.wolAutoDetect;
     applyAppearance();
+    renderWolView();
   } catch (_) {}
 }
 
@@ -309,6 +385,7 @@ async function saveAppSettings() {
         accentColor: state.accentColor,
         pollIntervalMs: state.pollIntervalMs,
         autoConnect: state.autoConnect,
+        wolAutoDetect: state.wolAutoDetect,
       }),
     });
   } catch (_) {}
@@ -327,6 +404,7 @@ function renderSavedServers() {
   }
   $('#btnDeleteSavedServer').disabled = !modalSel.value;
   renderDeviceTabs();
+  renderWolView();
 }
 
 function renderDeviceTabs() {
@@ -336,9 +414,11 @@ function renderDeviceTabs() {
     .map((t) => {
       const isActive = t.id === state.activeDeviceTabId;
       const isConn = isActive ? state.connected : Boolean(t.connected);
+      const isConnecting = Boolean(t.connecting);
+      const dotCls = isConn ? 'ok' : isConnecting ? 'connecting' : '';
       return `
       <div class="device-tab ${isActive ? 'active' : ''}" data-dtab="${escapeHtml(t.id)}">
-        <span class="device-tab-dot ${isConn ? 'ok' : ''}"></span>
+        <span class="device-tab-dot ${dotCls}"></span>
         <span class="device-tab-title">${escapeHtml(t.title)}</span>
         ${state.deviceTabs.length > 1 ? `<span class="device-tab-close" data-dclose="${escapeHtml(t.id)}">✕</span>` : ''}
       </div>`;
@@ -347,7 +427,7 @@ function renderDeviceTabs() {
 }
 
 function saveCurrentTabSnapshot() {
-  const cur = state.deviceTabs.find((t) => t.id === state.activeDeviceTabId);
+  const cur = getDeviceTab(state.activeDeviceTabId);
   if (!cur) return;
   cur.connected = state.connected;
   cur.telemetry = state.telemetry;
@@ -364,16 +444,16 @@ function saveCurrentTabSnapshot() {
 }
 
 function syncActiveDeviceTab(srv) {
-  let tab = state.deviceTabs.find((t) => t.id === state.activeDeviceTabId);
+  let tab = getDeviceTab(state.activeDeviceTabId);
   if (!tab) {
-    tab = { id: `dev-${++state.deviceTabCounter}`, serverId: null, title: 'Новая вкладка', host: '', port: 22, username: '', password: '', mac: '', connected: false };
+    tab = createDeviceTab();
     state.deviceTabs.push(tab);
     state.activeDeviceTabId = tab.id;
   }
   if (srv) {
     tab.serverId = srv.id || tab.serverId;
     tab.host = srv.host || '';
-    tab.port = srv.port || 22;
+    tab.port = Number(srv.port) || 22;
     tab.username = srv.username || '';
     tab.password = srv.password !== undefined ? srv.password : tab.password;
     if (srv.mac !== undefined) tab.mac = srv.mac || '';
@@ -383,9 +463,66 @@ function syncActiveDeviceTab(srv) {
   renderDeviceTabs();
 }
 
+function connectDeviceTab(tab, { forceReconnect = false, silent = false } = {}) {
+  if (!tab || !tab.host || !tab.username) return Promise.resolve(null);
+  if (!forceReconnect && tab.connectInFlight) return tab.connectInFlight;
+
+  tab.connecting = true;
+  renderDeviceTabs();
+
+  const p = api('/api/connect', {
+    sessionId: tab.id,
+    method: 'POST',
+    body: JSON.stringify({
+      host: tab.host,
+      port: tab.port,
+      username: tab.username,
+      password: tab.password || '',
+      useKey: true,
+      forceReconnect,
+    }),
+  })
+    .then(async (res) => {
+      tab.connected = Boolean(res.connected);
+      tab.connecting = false;
+      if (state.activeDeviceTabId === tab.id) {
+        state.connected = tab.connected;
+        state.demoMode = false;
+        updateConnectionUI();
+        startLivePolling();
+      }
+      renderDeviceTabs();
+      renderWolView();
+      if (!silent && state.activeDeviceTabId === tab.id) {
+        toast(`Подключено к ${tab.username}@${tab.host}`);
+      }
+      refreshAll(tab.id);
+      autoDetectAndSaveMac(true, tab.id);
+      return res;
+    })
+    .catch((err) => {
+      tab.connected = false;
+      tab.connecting = false;
+      if (state.activeDeviceTabId === tab.id) {
+        state.connected = false;
+        updateConnectionUI();
+        if (!silent) toast(`Ошибка: ${err.message}`, 'err');
+      }
+      renderDeviceTabs();
+      renderWolView();
+      return null;
+    })
+    .finally(() => {
+      if (tab.connectInFlight === p) tab.connectInFlight = null;
+    });
+
+  tab.connectInFlight = p;
+  return p;
+}
+
 async function switchDeviceTab(tabId) {
   if (tabId === state.activeDeviceTabId) return;
-  const tab = state.deviceTabs.find((t) => t.id === tabId);
+  const tab = getDeviceTab(tabId);
   if (!tab) return;
 
   saveCurrentTabSnapshot();
@@ -427,42 +564,15 @@ async function switchDeviceTab(tabId) {
 
   if (state.connected) {
     startLivePolling();
+    if (!tab.telemetry || Date.now() - (tab.lastRefreshAt || 0) > 30000) {
+      refreshAll(tab.id);
+    }
     return;
   }
 
   if (tab.host && tab.username) {
-    toast(`Подключение к ${tab.title}...`);
-    try {
-      const res = await api('/api/connect', {
-        method: 'POST',
-        body: JSON.stringify({
-          host: tab.host,
-          port: tab.port,
-          username: tab.username,
-          password: tab.password || '',
-          useKey: true,
-        }),
-      });
-      state.connected = res.connected;
-      tab.connected = res.connected;
-      state.demoMode = false;
-      updateConnectionUI();
-      renderDeviceTabs();
-      startLivePolling();
-      await refreshAll();
-      toast(`Подключено к ${tab.username}@${tab.host}`);
-      autoDetectAndSaveMac(true);
-    } catch (err) {
-      state.connected = false;
-      tab.connected = false;
-      updateConnectionUI();
-      renderDeviceTabs();
-      toast(`Ошибка: ${err.message}`, 'err');
-    }
-  } else {
-    state.connected = false;
-    updateConnectionUI();
-    renderDeviceTabs();
+    if (!tab.connectInFlight) toast(`Подключение к ${tab.title}...`);
+    connectDeviceTab(tab, { forceReconnect: false, silent: false });
   }
 }
 
@@ -488,7 +598,91 @@ function closeDeviceTab(tabId) {
   }
 }
 
+let tabDragState = null;
+let suppressTabClickUntil = 0;
+
+function persistDeviceTabsOrder() {
+  const ids = state.deviceTabs.map((t) => t.serverId).filter(Boolean);
+  if (ids.length < 2) return;
+  api('/api/servers/reorder', {
+    method: 'POST',
+    body: JSON.stringify({ ids }),
+  })
+    .then((res) => {
+      if (Array.isArray(res.items)) state.servers = res.items;
+      renderWolView();
+    })
+    .catch(() => {});
+}
+
+$('#deviceTabsList').addEventListener('pointerdown', (e) => {
+  if (e.button !== undefined && e.button !== 0) return;
+  if (e.target.closest('.device-tab-close')) return;
+  const tabEl = e.target.closest('.device-tab');
+  if (!tabEl || state.deviceTabs.length < 2) return;
+  tabDragState = {
+    tabId: tabEl.dataset.dtab,
+    tabEl,
+    listEl: $('#deviceTabsList'),
+    startX: e.clientX,
+    dragging: false,
+    moved: false,
+  };
+});
+
+window.addEventListener('pointermove', (e) => {
+  if (!tabDragState) return;
+  const { tabEl, listEl, startX } = tabDragState;
+  const dx = e.clientX - startX;
+  if (!tabDragState.dragging) {
+    if (Math.abs(dx) < 8) return;
+    tabDragState.dragging = true;
+    tabEl.classList.add('dragging');
+  }
+  const siblings = [...listEl.querySelectorAll('.device-tab')].filter((el) => el !== tabEl);
+  for (const sib of siblings) {
+    const rect = sib.getBoundingClientRect();
+    const mid = rect.left + rect.width / 2;
+    const tabIdx = state.deviceTabs.findIndex((t) => t.id === tabDragState.tabId);
+    const sibIdx = state.deviceTabs.findIndex((t) => t.id === sib.dataset.dtab);
+    if (tabIdx === -1 || sibIdx === -1) continue;
+    if (e.clientX < mid && tabIdx > sibIdx) {
+      const [moved] = state.deviceTabs.splice(tabIdx, 1);
+      state.deviceTabs.splice(sibIdx, 0, moved);
+      listEl.insertBefore(tabEl, sib);
+      tabDragState.startX = e.clientX;
+      tabDragState.moved = true;
+      break;
+    } else if (e.clientX > mid && tabIdx < sibIdx) {
+      const [moved] = state.deviceTabs.splice(tabIdx, 1);
+      state.deviceTabs.splice(sibIdx, 0, moved);
+      listEl.insertBefore(tabEl, sib.nextSibling);
+      tabDragState.startX = e.clientX;
+      tabDragState.moved = true;
+      break;
+    }
+  }
+  const offset = e.clientX - tabDragState.startX;
+  tabEl.style.transform = `translateX(${offset}px)`;
+});
+
+function finishTabDrag() {
+  if (!tabDragState) return;
+  const { dragging, moved, tabEl } = tabDragState;
+  tabDragState = null;
+  if (!dragging) return;
+  tabEl.classList.remove('dragging');
+  tabEl.style.transform = '';
+  suppressTabClickUntil = Date.now() + 180;
+  renderDeviceTabs();
+  if (moved) persistDeviceTabsOrder();
+}
+
+window.addEventListener('pointerup', finishTabDrag);
+window.addEventListener('pointercancel', finishTabDrag);
+
 $('#deviceTabsList').addEventListener('click', (e) => {
+  if (Date.now() < suppressTabClickUntil) return;
   const closeId = e.target.dataset.dclose;
   if (closeId) return closeDeviceTab(closeId);
   const tabEl = e.target.closest('.device-tab');
@@ -498,17 +692,7 @@ $('#deviceTabsList').addEventListener('click', (e) => {
 $('#btnAddDeviceTab').addEventListener('click', () => {
   saveCurrentTabSnapshot();
   stopLivePolling();
-  const newTab = {
-    id: `dev-${++state.deviceTabCounter}`,
-    serverId: null,
-    title: 'Новая вкладка',
-    host: '',
-    port: 22,
-    username: '',
-    password: '',
-    mac: '',
-    connected: false,
-  };
+  const newTab = createDeviceTab();
   state.deviceTabs.push(newTab);
   state.activeDeviceTabId = newTab.id;
   state.activeServerId = null;
@@ -522,7 +706,9 @@ $('#btnAddDeviceTab').addEventListener('click', () => {
   state.containers = [];
   state.images = [];
   state.services = [];
+  state.sftpItems = [];
   state.history = { cpu: [], ram: [], gpu: [], net: [] };
+  state.lastNet = null;
   fillServerForm(null);
   renderSavedServers();
   updateConnectionUI();
@@ -538,7 +724,6 @@ function fillServerForm(srv) {
     $('#inpPort').value = 22;
     $('#inpUser').value = '';
     $('#inpPass').value = '';
-    $('#inpMac').value = '';
     return;
   }
   $('#inpServerName').value = srv.name || '';
@@ -546,7 +731,6 @@ function fillServerForm(srv) {
   $('#inpPort').value = srv.port || 22;
   $('#inpUser').value = srv.username || '';
   $('#inpPass').value = srv.password || '';
-  $('#inpMac').value = srv.mac || '';
 }
 
 async function loadSavedServers() {
@@ -556,22 +740,21 @@ async function loadSavedServers() {
     state.activeServerId = res.activeId || state.servers[0]?.id || null;
     if (state.deviceTabs.length === 0) {
       if (state.servers.length > 0) {
-        state.deviceTabs = state.servers.map((s) => ({
-          id: `dev-${++state.deviceTabCounter}`,
-          serverId: s.id,
-          title: s.name || `${s.username}@${s.host}`,
-          host: s.host,
-          port: s.port,
-          username: s.username,
-          password: s.password || '',
-          mac: s.mac || '',
-        }));
+        state.deviceTabs = state.servers.map((s) =>
+          createDeviceTab({
+            serverId: s.id,
+            title: s.name || `${s.username}@${s.host}`,
+            host: s.host,
+            port: s.port,
+            username: s.username,
+            password: s.password || '',
+            mac: s.mac || '',
+          })
+        );
         const activeTab = state.deviceTabs.find((t) => t.serverId === state.activeServerId) || state.deviceTabs[0];
         state.activeDeviceTabId = activeTab.id;
       } else {
-        state.deviceTabs = [
-          { id: `dev-${++state.deviceTabCounter}`, serverId: null, title: 'Новая вкладка', host: '', port: 22, username: '', password: '', mac: '' },
-        ];
+        state.deviceTabs = [createDeviceTab()];
         state.activeDeviceTabId = state.deviceTabs[0].id;
       }
     }
@@ -591,8 +774,10 @@ async function fetchStatus() {
   try {
     await loadAppSettings();
     await loadSavedServers();
-    const data = await api('/api/status');
+    const activeTab = getDeviceTab(state.activeDeviceTabId);
+    const data = await api('/api/status', { sessionId: activeTab?.id || state.activeDeviceTabId });
     state.connected = data.connected;
+    if (activeTab) activeTab.connected = Boolean(data.connected);
     if (data.connected) {
       if (data.host) state.host = data.host;
       if (data.port) state.port = data.port;
@@ -609,32 +794,17 @@ async function fetchStatus() {
         ? `Найдены ключи: ${state.availableKeys.join(', ')}`
         : 'SSH-ключ не создан — используйте пароль или «Установить ключ»';
     updateConnectionUI();
+    renderDeviceTabs();
     await fetchPasswords();
-    if (!state.connected && state.autoConnect && state.host && state.username) {
+    if (!state.connected && state.autoConnect && state.host && state.username && activeTab) {
       const active = state.servers.find((s) => s.id === state.activeServerId);
       if (state.availableKeys.length > 0 || active?.password) {
-        try {
-          const autoRes = await api('/api/connect', {
-            method: 'POST',
-            body: JSON.stringify({
-              host: state.host,
-              port: state.port,
-              username: state.username,
-              password: active?.password || '',
-              useKey: true,
-            }),
-          });
-          state.connected = autoRes.connected;
-          updateConnectionUI();
-          renderDeviceTabs();
-          if (state.connected) toast(`Автоподключение к ${state.username}@${state.host}`);
-        } catch (_) {}
+        await connectDeviceTab(activeTab, { forceReconnect: false, silent: false });
       }
-    }
-    if (state.connected) {
+    } else if (state.connected && activeTab) {
       startLivePolling();
-      await refreshAll();
-      autoDetectAndSaveMac(true);
+      await refreshAll(activeTab.id);
+      autoDetectAndSaveMac(true, activeTab.id);
     }
   } catch (e) {
     console.error(e);
@@ -654,25 +824,35 @@ function startLivePolling() {
         if (t.gpu?.available) {
           t.gpu.utilPercent = Math.max(2, Math.min(95, t.gpu.utilPercent + Math.round((Math.random() - 0.5) * 6)));
         }
-        renderTelemetry();
+        const activeTab = getDeviceTab(state.activeDeviceTabId);
+        recordTabTelemetrySample(activeTab || { history: state.history, lastNet: state.lastNet }, t);
+        renderTelemetry(false);
       }
       return;
     }
-    if (!state.connected || state.telemetryBusy) return;
-    state.telemetryBusy = true;
+    const tabId = state.activeDeviceTabId;
+    const tab = getDeviceTab(tabId);
+    if (!tab || !tab.connected || tab.telemetryBusy) return;
+    tab.telemetryBusy = true;
     try {
-      const res = await api('/api/telemetry');
-      state.telemetry = res.telemetry;
-      renderTelemetry();
+      const res = await api('/api/telemetry', { sessionId: tabId });
+      tab.telemetry = res.telemetry;
+      recordTabTelemetrySample(tab, res.telemetry);
+      if (state.activeDeviceTabId === tabId) {
+        state.telemetry = tab.telemetry;
+        state.history = tab.history;
+        state.lastNet = tab.lastNet;
+        renderTelemetry(false);
+      }
     } catch (err) {
-      if (state.connected && err.code !== 'NOT_CONNECTED') {
+      if (tab.connected && err.code !== 'NOT_CONNECTED') {
         try {
-          const st = await api('/api/status');
-          if (!st.connected) markDisconnected('Соединение с сервером разорвано');
+          const st = await api('/api/status', { sessionId: tabId });
+          if (!st.connected) markDisconnected('Соединение с сервером разорвано', tabId);
         } catch (_) {}
       }
     } finally {
-      state.telemetryBusy = false;
+      tab.telemetryBusy = false;
     }
   }, state.pollIntervalMs);
 }
@@ -690,40 +870,68 @@ function updateLiveButton() {
   btn.classList.toggle('btn-live-on', state.livePolling);
 }
 
-async function refreshAll() {
+function refreshAll(targetTabId) {
+  if (typeof targetTabId !== 'string' || !targetTabId) targetTabId = state.activeDeviceTabId;
   if (state.demoMode) {
     state.telemetry = JSON.parse(JSON.stringify(DEMO_DATA.telemetry));
     state.sites = JSON.parse(JSON.stringify(DEMO_DATA.sites));
     state.containers = JSON.parse(JSON.stringify(DEMO_DATA.containers));
     state.images = JSON.parse(JSON.stringify(DEMO_DATA.images));
+    recordTabTelemetrySample({ history: state.history, lastNet: state.lastNet }, state.telemetry);
     renderAll();
-    return;
+    return Promise.resolve();
   }
-  if (!state.connected) return;
-  try {
-    const [teleRes, sitesRes, dockerRes] = await Promise.all([
-      api('/api/telemetry'),
-      api('/api/sites'),
-      api('/api/docker'),
-    ]);
-    state.telemetry = teleRes.telemetry;
-    state.sites = sitesRes.sites || [];
-    state.containers = dockerRes.containers || [];
-    state.images = dockerRes.images || [];
-    if (dockerRes.dockerError) toast(`Docker: ${dockerRes.dockerError}`, 'err');
-    renderAll();
-  } catch (err) {
-    toast(err.message, 'err');
-  }
+  const tab = getDeviceTab(targetTabId);
+  if (!tab || !tab.connected) return Promise.resolve();
+  if (tab.refreshInFlight) return tab.refreshInFlight;
+
+  const p = (async () => {
+    try {
+      const [teleRes, sitesRes, dockerRes] = await Promise.all([
+        api('/api/telemetry', { sessionId: targetTabId }),
+        api('/api/sites', { sessionId: targetTabId }),
+        api('/api/docker', { sessionId: targetTabId }),
+      ]);
+      tab.telemetry = teleRes.telemetry;
+      recordTabTelemetrySample(tab, teleRes.telemetry);
+      tab.sites = sitesRes.sites || [];
+      tab.containers = dockerRes.containers || [];
+      tab.images = dockerRes.images || [];
+      tab.lastRefreshAt = Date.now();
+      if (state.activeDeviceTabId === targetTabId) {
+        state.telemetry = tab.telemetry;
+        state.sites = tab.sites;
+        state.containers = tab.containers;
+        state.images = tab.images;
+        state.history = tab.history;
+        state.lastNet = tab.lastNet;
+        if (dockerRes.dockerError) toast(`Docker: ${dockerRes.dockerError}`, 'err');
+        renderAll();
+      }
+    } catch (err) {
+      if (state.activeDeviceTabId === targetTabId && err.code !== 'NOT_CONNECTED') {
+        toast(err.message, 'err');
+      }
+    } finally {
+      if (tab.refreshInFlight === p) tab.refreshInFlight = null;
+    }
+  })();
+
+  tab.refreshInFlight = p;
+  return p;
 }
 
 function renderAll() {
-  renderTelemetry();
+  renderTelemetry(false);
   renderSites();
   populateSiteSelect();
   renderDocker();
   renderOverviewLists();
+  if ($('#sftpPathInput')) $('#sftpPathInput').value = state.sftpPath || '/';
+  renderSftp();
+  renderServices();
   renderPasswords();
+  renderWolView();
 }
 
 function pushHistory(key, val) {
@@ -734,7 +942,11 @@ function pushHistory(key, val) {
 
 function drawSparkline(svgId, values, maxVal = 100, color = '#f59e0b') {
   const svg = $(svgId);
-  if (!svg || values.length < 2) return;
+  if (!svg) return;
+  if (!values || values.length < 2) {
+    svg.innerHTML = '';
+    return;
+  }
   const w = 200;
   const h = 32;
   const max = Math.max(maxVal, ...values, 1);
@@ -770,28 +982,54 @@ function updateAlerts() {
   }
 }
 
-function renderTelemetry() {
+function renderTelemetry(recordSample = false) {
   const t = state.telemetry;
-  if (!t) return;
+  if (!t) {
+    $('#topCpu').textContent = '—';
+    $('#topRam').textContent = '—';
+    $('#topDisk').textContent = '—';
+    $('#topGpu').textContent = '—';
+    $('#topNet').textContent = '—';
+    $('#ovUptimeLine').textContent = 'Телеметрия, сайты и контейнеры';
+    $('#railOs').textContent = '—';
+    $('#railKernel').textContent = '—';
+    $('#railLoad').textContent = '—';
+    $('#ovCpuVal').textContent = '0%';
+    $('#ovCpuBar').style.width = '0%';
+    $('#ovCpuSub').textContent = '— ядер';
+    $('#ovRamVal').textContent = '0%';
+    $('#ovRamBar').style.width = '0%';
+    $('#ovRamSub').textContent = '0 / 0 МБ';
+    $('#ovDiskVal').textContent = '0%';
+    $('#ovDiskBar').style.width = '0%';
+    $('#ovDiskSub').textContent = '0 / 0 ГБ';
+    $('#ovGpuVal').textContent = '—';
+    $('#ovGpuBar').style.width = '0%';
+    $('#ovGpuSub').textContent = 'Не обнаружена';
+    $('#ovNetVal').textContent = '0 КБ/с';
+    $('#ovNetSub').textContent = '↓ 0 · ↑ 0';
+    $('#ovSummaryVal').textContent = '0 / 0';
+    $('#ovRunCount').textContent = '0';
+    $('#ovSiteCount').textContent = '0';
+    $('#ovDockerVer').textContent = 'Docker: —';
+    $('#navSitesCount').classList.add('hidden');
+    $('#navDockerCount').classList.add('hidden');
+    drawSparkline('#sparkCpu', []);
+    drawSparkline('#sparkRam', []);
+    drawSparkline('#sparkGpu', []);
+    drawSparkline('#sparkNet', []);
+    updateAlerts();
+    return;
+  }
+
+  if (recordSample) {
+    const activeTab = getDeviceTab(state.activeDeviceTabId);
+    recordTabTelemetrySample(activeTab || { history: state.history, lastNet: state.lastNet }, t);
+  }
+
   const ramPct = t.memTotalMb ? Math.round((t.memUsedMb / t.memTotalMb) * 100) : 0;
-
-  let rxRate = 0;
-  let txRate = 0;
-  const now = Date.now();
-  if (t.netRxBytes !== undefined && state.lastNet) {
-    const dt = Math.max(0.5, (now - state.lastNet.ts) / 1000);
-    rxRate = Math.max(0, (t.netRxBytes - state.lastNet.rx) / dt);
-    txRate = Math.max(0, (t.netTxBytes - state.lastNet.tx) / dt);
-  }
-  if (t.netRxBytes !== undefined) {
-    state.lastNet = { rx: t.netRxBytes, tx: t.netTxBytes, ts: now };
-  }
-
-  pushHistory('cpu', t.cpuPercent);
-  pushHistory('ram', ramPct);
-  pushHistory('gpu', t.gpu?.available ? t.gpu.utilPercent : 0);
-  pushHistory('net', Math.round((rxRate + txRate) / 1024));
-
+  const rxRate = t._rxRate || 0;
+  const txRate = t._txRate || 0;
   const cpuTempTxt = t.cpuTempC ? ` · ${t.cpuTempC}°C` : '';
   const gpuTempTxt = t.gpu?.available && t.gpu.tempC !== null ? ` · ${t.gpu.tempC}°C` : '';
 
@@ -831,6 +1069,7 @@ function renderTelemetry() {
     $('#ovGpuVal').textContent = '—';
     $('#ovGpuBar').style.width = '0%';
     $('#ovGpuSub').textContent = 'GPU не обнаружена';
+    drawSparkline('#sparkGpu', []);
   }
 
   $('#ovNetVal').textContent = formatRate(rxRate + txRate);
@@ -1484,17 +1723,19 @@ $('#btnSaveServer').addEventListener('click', async () => {
   const port = Number($('#inpPort').value) || 22;
   const username = $('#inpUser').value.trim();
   const password = $('#inpPass').value;
-  const mac = $('#inpMac').value.trim();
   const name = $('#inpServerName').value.trim();
   const id = $('#savedServersSelect').value || undefined;
   if (!host || !username) return toast('Укажите хост и пользователя', 'err');
   try {
     const res = await api('/api/servers', {
       method: 'POST',
-      body: JSON.stringify({ id, name, host, port, username, password, mac, setActive: true }),
+      body: JSON.stringify({ id, name, host, port, username, password, setActive: true }),
     });
     state.servers = res.items || [];
     state.activeServerId = res.activeId;
+    state.host = host;
+    state.port = port;
+    state.username = username;
     state.mac = res.item?.mac || '';
     renderSavedServers();
     syncActiveDeviceTab(res.item);
@@ -1505,40 +1746,156 @@ $('#btnSaveServer').addEventListener('click', async () => {
   }
 });
 
-async function autoDetectAndSaveMac(silent = true) {
-  if (!state.connected) return;
-  if (getActiveServerMac()) return;
+// --- Wake-on-LAN Section & Auto MAC Detection ---
+function renderWolView() {
+  const modeSwitch = $('#wolModeSwitch');
+  if (!modeSwitch) return;
+
+  const isAuto = Boolean(state.wolAutoDetect);
+  $$('#wolModeSwitch .pill').forEach((p) => {
+    p.classList.toggle('active', (p.dataset.wolMode === 'auto') === isAuto);
+  });
+  const hint = $('#wolModeHint');
+  if (hint) {
+    hint.textContent = isAuto
+      ? 'Автоматический режим: при подключении по SSH панель сама вытягивает физический MAC-адрес сервера и сохраняет его.'
+      : 'Ручной режим: автоопределение отключено — MAC-адрес вводится и сохраняется вручную.';
+  }
+
+  const sel = $('#wolServerSelect');
+  if (sel) {
+    const prev = sel.value;
+    const opts = [];
+    for (const s of state.servers) {
+      opts.push(`<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)} (${escapeHtml(s.host)}${s.mac ? ` · ${escapeHtml(s.mac)}` : ''})</option>`);
+    }
+    opts.push('<option value="__custom__">Произвольный MAC-адрес...</option>');
+    sel.innerHTML = opts.join('');
+    if (prev && [...sel.options].some((o) => o.value === prev)) {
+      sel.value = prev;
+    } else if (state.activeServerId && state.servers.some((s) => s.id === state.activeServerId)) {
+      sel.value = state.activeServerId;
+    } else if (state.servers.length > 0) {
+      sel.value = state.servers[0].id;
+    } else {
+      sel.value = '__custom__';
+    }
+    const selSrv = state.servers.find((s) => s.id === sel.value);
+    if (selSrv && document.activeElement !== $('#wolMacInput')) {
+      $('#wolMacInput').value = selSrv.mac || '';
+    }
+    $('#btnWolSaveMac').disabled = !selSrv;
+  }
+
+  const listEl = $('#wolServersList');
+  if (listEl) {
+    if (state.servers.length === 0) {
+      listEl.innerHTML = '<div class="panel empty-state">Нет сохранённых серверов</div>';
+    } else {
+      listEl.innerHTML = state.servers
+        .map((s) => {
+          const matchingTab = state.deviceTabs.find((t) => t.serverId === s.id || (t.host === s.host && Number(t.port) === Number(s.port) && t.username === s.username));
+          const isOnline = matchingTab
+            ? (matchingTab.id === state.activeDeviceTabId ? state.connected : Boolean(matchingTab.connected))
+            : false;
+          const hasMac = Boolean(s.mac);
+          return `
+          <div class="item-card">
+            <div class="item-card-head">
+              <div class="item-card-main">
+                <div class="item-title">${escapeHtml(s.name)}</div>
+                <div class="c-sub mono">${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port}</div>
+              </div>
+              <span class="badge ${isOnline ? 'badge-ok' : ''}">${isOnline ? 'Онлайн' : 'Офлайн'}</span>
+            </div>
+            <div><span class="wol-mac-pill mono">${hasMac ? escapeHtml(s.mac) : 'MAC не задан'}</span></div>
+            <div class="item-actions">
+              <button type="button" class="btn btn-primary btn-sm" data-wol-act="wake" data-id="${escapeHtml(s.id)}" ${hasMac ? '' : 'disabled'}>⚡ Разбудить</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-wol-act="detect" data-id="${escapeHtml(s.id)}">Определить</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-wol-act="edit" data-id="${escapeHtml(s.id)}">Изменить</button>
+            </div>
+          </div>`;
+        })
+        .join('');
+    }
+  }
+}
+
+async function autoDetectAndSaveMac(silent = true, targetTabId = state.activeDeviceTabId) {
+  if (!state.wolAutoDetect) return;
+  const tab = getDeviceTab(targetTabId);
+  if (!tab || !tab.connected) return;
+  if (tab.mac) return;
+  const srv = state.servers.find((s) => s.id === tab.serverId);
+  if (srv?.mac) {
+    tab.mac = srv.mac;
+    return;
+  }
   try {
     const res = await api('/api/wol/detect', {
+      sessionId: targetTabId,
       method: 'POST',
       body: JSON.stringify({
-        serverId: state.activeServerId || undefined,
-        host: state.host,
-        port: state.port,
-        username: state.username,
+        serverId: tab.serverId || undefined,
+        host: tab.host,
+        port: tab.port,
+        username: tab.username,
         save: true,
       }),
     });
     if (!res.mac) return;
-    state.mac = res.mac;
-    const tab = state.deviceTabs.find((t) => t.id === state.activeDeviceTabId);
-    if (tab) tab.mac = res.mac;
+    tab.mac = res.mac;
+    if (state.activeDeviceTabId === targetTabId) state.mac = res.mac;
     if (Array.isArray(res.items)) state.servers = res.items;
-    if ($('#inpHost').value.trim() === state.host) {
-      $('#inpMac').value = res.mac;
-    }
     updateConnectionUI();
+    renderWolView();
     toast(res.saved ? `MAC-адрес определён и сохранён: ${res.mac}` : `MAC-адрес определён: ${res.mac}`);
   } catch (err) {
     if (!silent) toast(err.message, 'err');
   }
 }
 
-async function wakeServer({ mac, serverId } = {}) {
+async function detectMacForServer(serverObj, targetSessionId) {
+  const srv = serverObj || state.servers.find((s) => s.id === state.activeServerId) || null;
+  const matchingTab = srv
+    ? state.deviceTabs.find((t) => t.serverId === srv.id || (t.host === srv.host && Number(t.port) === Number(srv.port) && t.username === srv.username))
+    : getDeviceTab(state.activeDeviceTabId);
+  const sessId = targetSessionId || matchingTab?.id || state.activeDeviceTabId;
+  const host = srv?.host || matchingTab?.host || state.host;
+  const port = Number(srv?.port || matchingTab?.port || state.port || 22);
+  const username = srv?.username || matchingTab?.username || state.username;
+
+  const res = await api('/api/wol/detect', {
+    sessionId: sessId,
+    method: 'POST',
+    body: JSON.stringify({
+      serverId: srv?.id || undefined,
+      host,
+      port,
+      username,
+      save: Boolean(srv?.id),
+    }),
+  });
+  if (res.mac) {
+    if (Array.isArray(res.items)) state.servers = res.items;
+    if (matchingTab) matchingTab.mac = res.mac;
+    if (state.activeDeviceTabId === sessId) state.mac = res.mac;
+    updateConnectionUI();
+    renderWolView();
+  }
+  return res;
+}
+
+async function wakeServer({ mac, serverId, broadcast, port } = {}) {
   try {
     const res = await api('/api/wol/wake', {
       method: 'POST',
-      body: JSON.stringify({ mac: mac || '', serverId: serverId || undefined }),
+      body: JSON.stringify({
+        mac: mac || '',
+        serverId: serverId || undefined,
+        broadcast: broadcast || '',
+        port: Number(port) || 0,
+      }),
     });
     toast(`WoL-пакет отправлен на ${res.mac} (${res.sentCount} шт.)`);
   } catch (err) {
@@ -1546,41 +1903,117 @@ async function wakeServer({ mac, serverId } = {}) {
   }
 }
 
-$('#btnDetectMac').addEventListener('click', async () => {
-  const btn = $('#btnDetectMac');
+$('#wolModeSwitch')?.addEventListener('click', (e) => {
+  const pill = e.target.closest('.pill[data-wol-mode]');
+  if (!pill) return;
+  state.wolAutoDetect = pill.dataset.wolMode === 'auto';
+  saveAppSettings();
+  renderWolView();
+  toast(state.wolAutoDetect ? 'Режим WoL: автоматическое определение MAC' : 'Режим WoL: ручной ввод MAC');
+  if (state.wolAutoDetect && state.connected) {
+    autoDetectAndSaveMac(true, state.activeDeviceTabId);
+  }
+});
+
+$('#wolServerSelect')?.addEventListener('change', (e) => {
+  const id = e.target.value;
+  const srv = state.servers.find((s) => s.id === id);
+  $('#wolMacInput').value = srv?.mac || '';
+  $('#btnWolSaveMac').disabled = !srv;
+});
+
+$('#btnWolDetectForSelected')?.addEventListener('click', async () => {
+  const btn = $('#btnWolDetectForSelected');
   btn.disabled = true;
   btn.textContent = '...';
   try {
-    const host = $('#inpHost').value.trim() || state.host;
-    const port = Number($('#inpPort').value) || state.port || 22;
-    const username = $('#inpUser').value.trim() || state.username;
-    const serverId = $('#savedServersSelect').value || undefined;
-    const res = await api('/api/wol/detect', {
-      method: 'POST',
-      body: JSON.stringify({ serverId, host, port, username, save: Boolean(serverId) }),
-    });
+    const selId = $('#wolServerSelect').value;
+    const srv = selId && selId !== '__custom__' ? state.servers.find((s) => s.id === selId) : null;
+    const res = await detectMacForServer(srv);
     if (res.mac) {
-      $('#inpMac').value = res.mac;
-      state.mac = res.mac;
-      const tab = state.deviceTabs.find((t) => t.id === state.activeDeviceTabId);
-      if (tab && (!tab.host || tab.host === host)) tab.mac = res.mac;
-      if (Array.isArray(res.items)) state.servers = res.items;
-      updateConnectionUI();
+      $('#wolMacInput').value = res.mac;
       toast(res.saved ? `MAC определён и сохранён: ${res.mac}` : `MAC определён: ${res.mac}`);
     }
   } catch (err) {
     toast(err.message, 'err');
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Определить';
+    btn.textContent = 'Определить MAC';
   }
 });
 
-$('#btnWakeModal').addEventListener('click', () => {
-  wakeServer({
-    mac: $('#inpMac').value.trim(),
-    serverId: $('#savedServersSelect').value || undefined,
+$('#btnWolSaveMac')?.addEventListener('click', async () => {
+  const selId = $('#wolServerSelect').value;
+  const srv = state.servers.find((s) => s.id === selId);
+  if (!srv) return toast('Выберите сервер из списка', 'err');
+  const mac = $('#wolMacInput').value.trim();
+  try {
+    const res = await api('/api/servers', {
+      method: 'POST',
+      body: JSON.stringify({
+        id: srv.id,
+        name: srv.name,
+        host: srv.host,
+        port: srv.port,
+        username: srv.username,
+        mac,
+        setActive: false,
+      }),
+    });
+    state.servers = res.items || [];
+    for (const t of state.deviceTabs) {
+      if (t.serverId === srv.id) t.mac = res.item?.mac || '';
+    }
+    if (state.activeServerId === srv.id) state.mac = res.item?.mac || '';
+    updateConnectionUI();
+    renderWolView();
+    toast(res.item?.mac ? `MAC сохранён: ${res.item.mac}` : 'MAC-адрес очищен');
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+});
+
+$('#wolManualForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const selId = $('#wolServerSelect').value;
+  await wakeServer({
+    mac: $('#wolMacInput').value.trim(),
+    serverId: selId && selId !== '__custom__' ? selId : undefined,
+    broadcast: $('#wolBroadcastInput').value.trim(),
+    port: Number($('#wolPortInput').value) || 9,
   });
+});
+
+$('#wolServersList')?.addEventListener('click', async (e) => {
+  const btn = e.target.closest('button[data-wol-act]');
+  if (!btn) return;
+  const act = btn.dataset.wolAct;
+  const id = btn.dataset.id;
+  const srv = state.servers.find((s) => s.id === id);
+  if (!srv) return;
+  if (act === 'wake') {
+    await wakeServer({ mac: srv.mac, serverId: srv.id });
+  } else if (act === 'detect') {
+    btn.disabled = true;
+    try {
+      const res = await detectMacForServer(srv);
+      if (res.mac) {
+        if ($('#wolServerSelect')?.value === srv.id) $('#wolMacInput').value = res.mac;
+        toast(`MAC для ${srv.name}: ${res.mac}`);
+      }
+    } catch (err) {
+      toast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  } else if (act === 'edit') {
+    if ($('#wolServerSelect')) {
+      $('#wolServerSelect').value = srv.id;
+      $('#wolMacInput').value = srv.mac || '';
+      $('#btnWolSaveMac').disabled = false;
+      $('#wolMacInput').focus();
+    }
+  }
 });
 
 $('#btnWakeServer').addEventListener('click', () => {
@@ -1612,36 +2045,60 @@ $('#connectForm').addEventListener('submit', async (e) => {
   const btn = $('#btnDoConnect');
   btn.disabled = true;
   btn.textContent = 'Подключение...';
+  const targetTabId = state.activeDeviceTabId;
+  const tab = getDeviceTab(targetTabId);
+  if (tab) {
+    tab.connecting = true;
+    renderDeviceTabs();
+  }
   try {
     const res = await api('/api/connect', {
+      sessionId: targetTabId,
       method: 'POST',
       body: JSON.stringify({
         host: $('#inpHost').value.trim(),
         port: Number($('#inpPort').value) || 22,
         username: $('#inpUser').value.trim(),
         password: $('#inpPass').value,
+        forceReconnect: true,
       }),
     });
-    state.connected = res.connected;
-    state.demoMode = false;
-    state.host = res.host;
-    state.port = res.port;
-    state.username = res.username;
-    syncActiveDeviceTab({
-      name: $('#inpServerName').value.trim() || `${res.username}@${res.host}`,
-      host: res.host,
-      port: res.port,
-      username: res.username,
-      password: $('#inpPass').value,
-    });
-    $('#connectModal').classList.add('hidden');
-    updateConnectionUI();
+    if (tab) {
+      tab.connecting = false;
+      tab.connected = res.connected;
+      tab.host = res.host;
+      tab.port = res.port;
+      tab.username = res.username;
+      tab.password = $('#inpPass').value;
+      tab.title = $('#inpServerName').value.trim() || `${res.username}@${res.host}`;
+    }
+    if (state.activeDeviceTabId === targetTabId) {
+      state.connected = res.connected;
+      state.demoMode = false;
+      state.host = res.host;
+      state.port = res.port;
+      state.username = res.username;
+      syncActiveDeviceTab({
+        name: $('#inpServerName').value.trim() || `${res.username}@${res.host}`,
+        host: res.host,
+        port: res.port,
+        username: res.username,
+        password: $('#inpPass').value,
+      });
+      $('#connectModal').classList.add('hidden');
+      updateConnectionUI();
+      startLivePolling();
+    }
     renderDeviceTabs();
-    toast(`Подключено к ${state.username}@${state.host}`);
-    startLivePolling();
-    await refreshAll();
-    autoDetectAndSaveMac(true);
+    renderWolView();
+    toast(`Подключено к ${res.username}@${res.host}`);
+    await refreshAll(targetTabId);
+    autoDetectAndSaveMac(true, targetTabId);
   } catch (err) {
+    if (tab) {
+      tab.connecting = false;
+      renderDeviceTabs();
+    }
     errBox.textContent = err.message;
     errBox.classList.remove('hidden');
   } finally {
@@ -1651,11 +2108,9 @@ $('#connectForm').addEventListener('submit', async (e) => {
 });
 
 $('#btnDisconnect').addEventListener('click', async () => {
-  await api('/api/disconnect', { method: 'POST' });
-  state.connected = false;
-  stopLivePolling();
-  updateConnectionUI();
-  renderDeviceTabs();
+  const targetTabId = state.activeDeviceTabId;
+  await api('/api/disconnect', { sessionId: targetTabId, method: 'POST' });
+  markDisconnected('', targetTabId);
   $('#connectModal').classList.add('hidden');
   toast('SSH отключен');
 });
@@ -1666,8 +2121,11 @@ $('#btnInstallSshKey').addEventListener('click', async () => {
   const btn = $('#btnInstallSshKey');
   btn.disabled = true;
   btn.textContent = 'Установка...';
+  const targetTabId = state.activeDeviceTabId;
+  const tab = getDeviceTab(targetTabId);
   try {
     const res = await api('/api/setup-ssh-key', {
+      sessionId: targetTabId,
       method: 'POST',
       body: JSON.stringify({
         host: $('#inpHost').value.trim(),
@@ -1676,19 +2134,28 @@ $('#btnInstallSshKey').addEventListener('click', async () => {
         password: $('#inpPass').value,
       }),
     });
-    state.connected = res.connected;
-    state.host = res.host;
-    state.port = res.port;
-    state.username = res.username;
-    state.availableKeys = res.availableKeys || [];
-    $('#keyHint').textContent = `Ключ установлен! Найдены: ${state.availableKeys.join(', ')}`;
-    $('#connectModal').classList.add('hidden');
-    updateConnectionUI();
+    if (tab) {
+      tab.connected = res.connected;
+      tab.host = res.host;
+      tab.port = res.port;
+      tab.username = res.username;
+    }
+    if (state.activeDeviceTabId === targetTabId) {
+      state.connected = res.connected;
+      state.host = res.host;
+      state.port = res.port;
+      state.username = res.username;
+      state.availableKeys = res.availableKeys || [];
+      $('#keyHint').textContent = `Ключ установлен! Найдены: ${state.availableKeys.join(', ')}`;
+      $('#connectModal').classList.add('hidden');
+      updateConnectionUI();
+      startLivePolling();
+    }
     renderDeviceTabs();
+    renderWolView();
     toast('SSH-ключ установлен!');
-    startLivePolling();
-    await refreshAll();
-    autoDetectAndSaveMac(true);
+    await refreshAll(targetTabId);
+    autoDetectAndSaveMac(true, targetTabId);
   } catch (err) {
     errBox.textContent = err.message;
     errBox.classList.remove('hidden');
@@ -1705,16 +2172,24 @@ function formatBytes(b) {
   return `${(b / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-async function loadSftpDir(dirPath) {
-  if (!state.connected) return;
+async function loadSftpDir(dirPath, targetTabId) {
+  if (typeof targetTabId !== 'string' || !targetTabId) targetTabId = state.activeDeviceTabId;
+  const tab = getDeviceTab(targetTabId);
+  if (!tab || !tab.connected) return;
   try {
-    const res = await api(`/api/sftp/list?path=${encodeURIComponent(dirPath || '')}`);
-    state.sftpPath = res.path;
-    state.sftpItems = res.items || [];
-    $('#sftpPathInput').value = state.sftpPath;
-    renderSftp();
+    const res = await api(`/api/sftp/list?path=${encodeURIComponent(dirPath || '')}`, { sessionId: targetTabId });
+    tab.sftpPath = res.path;
+    tab.sftpItems = res.items || [];
+    if (state.activeDeviceTabId === targetTabId) {
+      state.sftpPath = tab.sftpPath;
+      state.sftpItems = tab.sftpItems;
+      $('#sftpPathInput').value = state.sftpPath;
+      renderSftp();
+    }
   } catch (err) {
-    toast(err.message, 'err');
+    if (state.activeDeviceTabId === targetTabId && err.code !== 'NOT_CONNECTED') {
+      toast(err.message, 'err');
+    }
   }
 }
 
@@ -1827,14 +2302,21 @@ $('#btnSftpNewFolder').addEventListener('click', async () => {
 $$('.sftp-bm').forEach((btn) => btn.addEventListener('click', () => loadSftpDir(btn.dataset.path)));
 
 // --- Systemd Services ---
-async function loadServices() {
-  if (!state.connected) return;
+async function loadServices(targetTabId) {
+  if (typeof targetTabId !== 'string' || !targetTabId) targetTabId = state.activeDeviceTabId;
+  const tab = getDeviceTab(targetTabId);
+  if (!tab || !tab.connected) return;
   try {
-    const res = await api('/api/services');
-    state.services = res.services || [];
-    renderServices();
+    const res = await api('/api/services', { sessionId: targetTabId });
+    tab.services = res.services || [];
+    if (state.activeDeviceTabId === targetTabId) {
+      state.services = tab.services;
+      renderServices();
+    }
   } catch (err) {
-    toast(err.message, 'err');
+    if (state.activeDeviceTabId === targetTabId && err.code !== 'NOT_CONNECTED') {
+      toast(err.message, 'err');
+    }
   }
 }
 
@@ -2166,8 +2648,10 @@ $('#btnResetSettings').addEventListener('click', () => {
   state.accentColor = '#F59E0B';
   state.pollIntervalMs = 2000;
   state.autoConnect = true;
+  state.wolAutoDetect = true;
   saveAppSettings();
   applyAppearance();
+  renderWolView();
   toast('Настройки сброшены');
 });
 
@@ -2188,7 +2672,7 @@ function formatDiagnosticsText(d) {
   lines.push(`Сформирован: ${d.generatedAt}`);
   lines.push('');
   lines.push('[Приложение]');
-  lines.push(`Версия: v${d.app?.version || '1.0.2'} (${d.app?.runtimeMode || 'android'})`);
+  lines.push(`Версия: v${d.app?.version || '1.1.0'} (${d.app?.runtimeMode || 'android'})`);
   lines.push(`Папка данных: ${d.app?.dataDir || '?'}`);
   lines.push(`Локальный порт: ${d.app?.port || '?'} | Аптайм: ${d.app?.uptimeSec ?? 0} сек | JVM RAM: ${d.app?.usedMemMb ?? 0}/${d.app?.maxMemMb ?? 0} MB`);
   lines.push('');
@@ -2239,7 +2723,7 @@ async function runDiagnostics() {
     const serverErrors = (d.logs || []).filter((l) => l.level === 'error').length;
     const totalErrors = serverErrors + state.clientErrors.length;
 
-    setDiagChip('#diagChipEnv', `v${d.app?.version || '1.0.2'} (Android)`, 'ok');
+    setDiagChip('#diagChipEnv', `v${d.app?.version || '1.1.0'} (Android)`, 'ok');
     setDiagChip('#diagChipGithub', gh.ok ? `OK (${gh.latencyMs}ms)` : `Ошибка (${gh.error || '?'})`, gh.ok ? 'ok' : 'bad');
     if (ping.skipped) setDiagChip('#diagChipSsh', 'Не подключено', 'warn');
     else setDiagChip('#diagChipSsh', ping.ok ? `OK (${ping.latencyMs}ms)` : `Ошибка (${ping.error || '?'})`, ping.ok ? 'ok' : 'bad');

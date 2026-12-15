@@ -40,6 +40,7 @@ class SshSessionState(val id: String) {
     @Volatile var prevCpuTotal: Long = 0L
     @Volatile var prevCpuIdle: Long = 0L
     @Volatile var hasPrevCpu: Boolean = false
+    val connectLock = Any()
 }
 
 class SshManager(private val store: DataStore) {
@@ -107,81 +108,94 @@ class SshManager(private val store: DataStore) {
         username: String?,
         password: String?,
         passphrase: String?,
-        useKey: Boolean = true
+        useKey: Boolean = true,
+        forceReconnect: Boolean = false
     ): JSONObject {
         val s = getSession(sessionId)
-        disconnect(sessionId)
+        synchronized(s.connectLock) {
+            val targetHost = if (!host.isNullOrBlank()) host.trim() else s.host
+            val targetPort = if (port != null && port > 0) port else s.port
+            val targetUser = if (!username.isNullOrBlank()) username.trim() else s.username
 
-        if (!host.isNullOrBlank()) s.host = host.trim()
-        if (port != null && port > 0) s.port = port
-        if (!username.isNullOrBlank()) s.username = username.trim()
-
-        if (s.host.isBlank() || s.username.isBlank()) {
-            s.lastError = "Укажите хост и пользователя"
-            throw IllegalArgumentException(s.lastError)
-        }
-
-        s.connecting = true
-        s.lastError = null
-
-        try {
-            val jsch = JSch()
-            val keys = getAvailableKeys()
-            if (useKey && keys.isNotEmpty()) {
-                val keyPath = keys[0].absolutePath
-                if (!passphrase.isNullOrEmpty()) {
-                    jsch.addIdentity(keyPath, passphrase)
-                } else {
-                    jsch.addIdentity(keyPath)
-                }
+            if (!forceReconnect && s.connected && s.session?.isConnected == true &&
+                s.host == targetHost && s.port == targetPort && s.username == targetUser
+            ) {
+                return getStatusJson(sessionId)
             }
 
-            val jschSession = jsch.getSession(s.username, s.host, s.port)
-            jschSession.setConfig("StrictHostKeyChecking", "no")
-            if (useKey && keys.isNotEmpty()) {
-                jschSession.setConfig("PreferredAuthentications", "publickey,keyboard-interactive,password")
-            } else {
-                jschSession.setConfig("PreferredAuthentications", "password,keyboard-interactive,publickey")
+            disconnect(sessionId)
+
+            s.host = targetHost
+            s.port = targetPort
+            s.username = targetUser
+
+            if (s.host.isBlank() || s.username.isBlank()) {
+                s.lastError = "Укажите хост и пользователя"
+                throw IllegalArgumentException(s.lastError)
             }
 
-            if (!password.isNullOrEmpty()) {
-                jschSession.setPassword(password)
-            }
-
-            jschSession.userInfo = object : UserInfo, UIKeyboardInteractive {
-                override fun getPassphrase(): String? = passphrase
-                override fun getPassword(): String? = password
-                override fun promptPassword(message: String?): Boolean = !password.isNullOrEmpty()
-                override fun promptPassphrase(message: String?): Boolean = !passphrase.isNullOrEmpty()
-                override fun promptYesNo(message: String?): Boolean = true
-                override fun showMessage(message: String?) {}
-                override fun promptKeyboardInteractive(
-                    destination: String?,
-                    name: String?,
-                    instruction: String?,
-                    prompt: Array<out String>?,
-                    echo: BooleanArray?
-                ): Array<String>? {
-                    if (prompt == null || password.isNullOrEmpty()) return emptyArray()
-                    return Array(prompt.size) { password }
-                }
-            }
-
-            jschSession.setServerAliveInterval(5000)
-            jschSession.setServerAliveCountMax(2)
-            jschSession.connect(8000)
-
-            s.session = jschSession
-            s.connected = true
-            s.connecting = false
+            s.connecting = true
             s.lastError = null
-            return getStatusJson(sessionId)
-        } catch (err: Exception) {
-            s.connected = false
-            s.connecting = false
-            s.session = null
-            s.lastError = err.message ?: "SSH connection error"
-            throw err
+
+            try {
+                val jsch = JSch()
+                val keys = getAvailableKeys()
+                if (useKey && keys.isNotEmpty()) {
+                    val keyPath = keys[0].absolutePath
+                    if (!passphrase.isNullOrEmpty()) {
+                        jsch.addIdentity(keyPath, passphrase)
+                    } else {
+                        jsch.addIdentity(keyPath)
+                    }
+                }
+
+                val jschSession = jsch.getSession(s.username, s.host, s.port)
+                jschSession.setConfig("StrictHostKeyChecking", "no")
+                if (useKey && keys.isNotEmpty()) {
+                    jschSession.setConfig("PreferredAuthentications", "publickey,keyboard-interactive,password")
+                } else {
+                    jschSession.setConfig("PreferredAuthentications", "password,keyboard-interactive,publickey")
+                }
+
+                if (!password.isNullOrEmpty()) {
+                    jschSession.setPassword(password)
+                }
+
+                jschSession.userInfo = object : UserInfo, UIKeyboardInteractive {
+                    override fun getPassphrase(): String? = passphrase
+                    override fun getPassword(): String? = password
+                    override fun promptPassword(message: String?): Boolean = !password.isNullOrEmpty()
+                    override fun promptPassphrase(message: String?): Boolean = !passphrase.isNullOrEmpty()
+                    override fun promptYesNo(message: String?): Boolean = true
+                    override fun showMessage(message: String?) {}
+                    override fun promptKeyboardInteractive(
+                        destination: String?,
+                        name: String?,
+                        instruction: String?,
+                        prompt: Array<out String>?,
+                        echo: BooleanArray?
+                    ): Array<String>? {
+                        if (prompt == null || password.isNullOrEmpty()) return emptyArray()
+                        return Array(prompt.size) { password }
+                    }
+                }
+
+                jschSession.setServerAliveInterval(15000)
+                jschSession.setServerAliveCountMax(4)
+                jschSession.connect(15000)
+
+                s.session = jschSession
+                s.connected = true
+                s.connecting = false
+                s.lastError = null
+                return getStatusJson(sessionId)
+            } catch (err: Exception) {
+                s.connected = false
+                s.connecting = false
+                s.session = null
+                s.lastError = err.message ?: "SSH connection error"
+                throw err
+            }
         }
     }
 

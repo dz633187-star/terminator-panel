@@ -8,6 +8,8 @@ class SSHSession {
   constructor(id) {
     this.id = id;
     this.client = null;
+    this.pendingClient = null;
+    this.connectingPromise = null;
     this.connected = false;
     this.connecting = false;
     this.lastError = null;
@@ -63,6 +65,13 @@ class SSHManager {
 
   disconnect(sessionId = 'default') {
     const s = this.getSession(sessionId);
+    if (s.pendingClient && s.pendingClient !== s.client) {
+      try {
+        s.pendingClient.end();
+      } catch (_) {}
+    }
+    s.pendingClient = null;
+    s.connectingPromise = null;
     if (s.client) {
       try {
         s.client.end();
@@ -75,13 +84,39 @@ class SSHManager {
     s.prevCpuStat = null;
   }
 
-  connect({ sessionId = 'default', host, port, username, password, passphrase, useKey = true } = {}) {
+  connect({ sessionId = 'default', host, port, username, password, passphrase, useKey = true, forceReconnect = false } = {}) {
     const s = this.getSession(sessionId);
+    const targetHost = host ? host.trim() : s.config.host;
+    const targetPort = Number(port) || s.config.port || 22;
+    const targetUser = username ? username.trim() : s.config.username;
+
+    if (
+      !forceReconnect &&
+      s.connected &&
+      s.client &&
+      s.config.host === targetHost &&
+      s.config.port === targetPort &&
+      s.config.username === targetUser
+    ) {
+      return Promise.resolve(this.getStatus(sessionId));
+    }
+
+    if (
+      !forceReconnect &&
+      s.connecting &&
+      s.connectingPromise &&
+      s.config.host === targetHost &&
+      s.config.port === targetPort &&
+      s.config.username === targetUser
+    ) {
+      return s.connectingPromise;
+    }
+
     this.disconnect(sessionId);
 
-    if (host) s.config.host = host.trim();
-    if (port) s.config.port = Number(port) || 22;
-    if (username) s.config.username = username.trim();
+    s.config.host = targetHost;
+    s.config.port = targetPort;
+    s.config.username = targetUser;
 
     s.connecting = true;
     s.lastError = null;
@@ -90,9 +125,9 @@ class SSHManager {
       host: s.config.host,
       port: s.config.port,
       username: s.config.username,
-      readyTimeout: 8000,
-      keepaliveInterval: 5000,
-      keepaliveCountMax: 2,
+      readyTimeout: 15000,
+      keepaliveInterval: 15000,
+      keepaliveCountMax: 4,
     };
 
     if (password) {
@@ -115,38 +150,63 @@ class SSHManager {
       }
     }
 
-    return new Promise((resolve, reject) => {
+    const promise = new Promise((resolve, reject) => {
       const conn = new Client();
+      s.pendingClient = conn;
+      let settled = false;
 
       conn.on('ready', () => {
+        if (s.pendingClient === conn) s.pendingClient = null;
+        s.connectingPromise = null;
         s.client = conn;
         s.connected = true;
         s.connecting = false;
         s.lastError = null;
-        resolve(this.getStatus(sessionId));
+        if (!settled) {
+          settled = true;
+          resolve(this.getStatus(sessionId));
+        }
       });
 
       conn.on('error', (err) => {
-        s.connected = false;
-        s.connecting = false;
-        s.lastError = err.message || 'SSH connection error';
-        if (s.client === conn) s.client = null;
-        reject(err);
+        const isCurrent = s.client === conn || s.pendingClient === conn;
+        if (isCurrent) {
+          s.connected = false;
+          s.connecting = false;
+          s.lastError = err.message || 'SSH connection error';
+          if (s.client === conn) s.client = null;
+          if (s.pendingClient === conn) s.pendingClient = null;
+          s.connectingPromise = null;
+        }
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
       });
 
       conn.on('end', () => {
-        if (s.client === conn) {
+        const isCurrent = s.client === conn || s.pendingClient === conn;
+        if (isCurrent) {
           s.connected = false;
           s.connecting = false;
-          s.client = null;
+          if (s.client === conn) s.client = null;
+          if (s.pendingClient === conn) s.pendingClient = null;
+          s.connectingPromise = null;
         }
       });
 
       conn.on('close', () => {
-        if (s.client === conn) {
+        const isCurrent = s.client === conn || s.pendingClient === conn;
+        if (isCurrent) {
           s.connected = false;
           s.connecting = false;
-          s.client = null;
+          if (s.client === conn) s.client = null;
+          if (s.pendingClient === conn) s.pendingClient = null;
+          s.connectingPromise = null;
+        }
+        if (!settled) {
+          settled = true;
+          reject(new Error(s.lastError || 'SSH connection closed'));
         }
       });
 
@@ -157,11 +217,19 @@ class SSHManager {
       try {
         conn.connect(connectConfig);
       } catch (err) {
+        if (s.pendingClient === conn) s.pendingClient = null;
+        s.connectingPromise = null;
         s.connecting = false;
         s.lastError = err.message;
-        reject(err);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
       }
     });
+
+    s.connectingPromise = promise;
+    return promise;
   }
 
   ensureLocalKeyPair() {

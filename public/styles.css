@@ -1570,3 +1570,94 @@ h3 {
   .topbar-telemetry .hide-sm { display: none; }
   .metrics-grid { grid-template-columns: 1fr; }
 }
+
+/* Browser-like Tab Dragging & Connecting Indicator */
+.device-tab {
+  touch-action: none;
+  transition: background 0.12s, color 0.12s, transform 0.12s ease;
+}
+.device-tab.dragging {
+  opacity: 0.92;
+  background: var(--bg-elevated);
+  border-color: var(--accent-amber);
+  color: var(--text-primary);
+  z-index: 5;
+  position: relative;
+  cursor: grabbing;
+  transition: none;
+}
+
+@keyframes tabPulse {
+  0%, 100% { opacity: 0.4; }
+  50% { opacity: 1; }
+}
+.device-tab-dot.connecting {
+  background: var(--accent-amber);
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.7);
+  animation: tabPulse 1s infinite ease-in-out;
+}
+
+/* Wake-on-LAN View */
+.wol-form {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.wol-form-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-top: 2px;
+}
+.wol-servers-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wol-server-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  border-radius: 7px;
+  flex-wrap: wrap;
+}
+.wol-server-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 180px;
+  flex: 1;
+}
+.wol-server-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 13.5px;
+  flex-wrap: wrap;
+}
+.wol-server-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.wol-mac-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  font-size: 11.5px;
+  color: var(--text-primary);
+}
+.wol-server-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}

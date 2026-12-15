@@ -1127,6 +1127,31 @@ app.post('/api/servers/import', (req, res) => {
   res.json({ ok: true, added, total: data.items.length, activeId: data.activeId, items: data.items });
 });
 
+app.post('/api/servers/reorder', (req, res) => {
+  const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(String) : [];
+  if (ids.length === 0) {
+    return res.status(400).json({ ok: false, error: 'Не передан порядок серверов' });
+  }
+  const data = readJson(SERVERS_FILE, { activeId: null, items: [] });
+  if (!Array.isArray(data.items)) data.items = [];
+  const byId = new Map(data.items.map((s) => [s.id, s]));
+  const next = [];
+  const used = new Set();
+  for (const id of ids) {
+    const item = byId.get(id);
+    if (item && !used.has(id)) {
+      used.add(id);
+      next.push(item);
+    }
+  }
+  for (const item of data.items) {
+    if (!used.has(item.id)) next.push(item);
+  }
+  data.items = next;
+  writeJson(SERVERS_FILE, data);
+  res.json({ ok: true, activeId: data.activeId, items: data.items });
+});
+
 // --- Wake-on-LAN (WoL) Helpers & API ---
 function normalizeMac(raw) {
   const cleaned = String(raw || '').trim().replace(/[:\-.\s]/g, '').toLowerCase();

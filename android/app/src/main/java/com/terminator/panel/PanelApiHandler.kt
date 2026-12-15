@@ -29,7 +29,7 @@ class PanelApiHandler(
     private val ssh: SshManager
 ) {
     companion object {
-        const val APP_VERSION = "1.0.2"
+        const val APP_VERSION = "1.1.0"
         const val GITHUB_REPO = "dz633187-star/terminator-panel"
     }
 
@@ -70,6 +70,7 @@ class PanelApiHandler(
                 m == "DELETE" && p.startsWith("/api/passwords/") -> handlePasswordsDelete(p.removePrefix("/api/passwords/"))
                 m == "GET" && p == "/api/servers" -> handleServersList()
                 m == "POST" && p == "/api/servers/import" -> handleServersImport(req)
+                m == "POST" && p == "/api/servers/reorder" -> handleServersReorder(req)
                 m == "POST" && p == "/api/servers" -> handleServersSave(req)
                 m == "DELETE" && p.startsWith("/api/servers/") -> handleServersDelete(p.removePrefix("/api/servers/"))
                 m == "GET" && p == "/api/settings" -> okJson(JSONObject().put("settings", store.readSettings()))
@@ -170,7 +171,8 @@ class PanelApiHandler(
                 username = body.optString("username", null),
                 password = body.optString("password", null),
                 passphrase = body.optString("passphrase", null),
-                useKey = if (body.has("useKey")) body.optBoolean("useKey", true) else true
+                useKey = if (body.has("useKey")) body.optBoolean("useKey", true) else true,
+                forceReconnect = body.optBoolean("forceReconnect", false)
             )
             store.recordLog("info", "ssh", "Connected ${status.optString("username")}@${status.optString("host")}:${status.optInt("port")} (session=$sessionId)")
             okJson(status)
@@ -1123,6 +1125,37 @@ class PanelApiHandler(
                 .put("activeId", data.opt("activeId"))
                 .put("items", items)
         )
+    }
+
+    private fun handleServersReorder(req: HttpRequest): HttpResponse {
+        val body = parseBody(req)
+        val idsArr = body.optJSONArray("ids") ?: JSONArray()
+        if (idsArr.length() == 0) return errJson(400, "Не передан порядок серверов")
+        val data = store.readServers()
+        val items = data.optJSONArray("items") ?: JSONArray()
+        val byId = LinkedHashMap<String, JSONObject>()
+        for (i in 0 until items.length()) {
+            val item = items.optJSONObject(i) ?: continue
+            val id = item.optString("id")
+            if (id.isNotEmpty()) byId[id] = item
+        }
+        val next = JSONArray()
+        val used = HashSet<String>()
+        for (i in 0 until idsArr.length()) {
+            val id = idsArr.optString(i)
+            val item = byId[id]
+            if (item != null && used.add(id)) {
+                next.put(item)
+            }
+        }
+        for (i in 0 until items.length()) {
+            val item = items.optJSONObject(i) ?: continue
+            val id = item.optString("id")
+            if (!used.contains(id)) next.put(item)
+        }
+        data.put("items", next)
+        store.writeServers(data)
+        return okJson(JSONObject().put("activeId", data.opt("activeId")).put("items", next))
     }
 
     // --- Wake-on-LAN (WoL) ---

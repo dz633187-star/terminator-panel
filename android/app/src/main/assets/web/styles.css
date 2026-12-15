@@ -1046,3 +1046,63 @@ select.input { text-overflow: ellipsis; }
   .settings-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .card-list-inner { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 }
+
+/* Segmented 2-way control & Tab Dragging & WoL */
+.segmented-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 100%;
+}
+.segmented-2 .pill {
+  text-align: center;
+  padding: 7px 4px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.device-tab {
+  touch-action: pan-y;
+}
+.device-tab.dragging {
+  opacity: 0.92;
+  background: var(--bg-elevated);
+  border-color: var(--accent-amber);
+  color: var(--text-primary);
+  z-index: 5;
+  position: relative;
+}
+
+@keyframes tabPulse {
+  0%, 100% { opacity: 0.4; }
+  50% { opacity: 1; }
+}
+.device-tab-dot.connecting {
+  background: var(--accent-amber);
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.7);
+  animation: tabPulse 1s infinite ease-in-out;
+}
+
+.wol-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.wol-form-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.wol-mac-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  font-size: 11.5px;
+  color: var(--text-primary);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}

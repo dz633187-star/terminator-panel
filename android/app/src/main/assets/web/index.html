@@ -346,6 +346,65 @@
         </div>
       </section>
 
+      <!-- View: Wake-on-LAN -->
+      <section class="view" id="view-wol">
+        <div class="view-header">
+          <div>
+            <h1>Wake-on-LAN</h1>
+            <p class="subtitle">Пробуждение серверов по локальной сети и MAC-адреса</p>
+          </div>
+        </div>
+
+        <div class="settings-grid wol-grid">
+          <div class="panel settings-card">
+            <h2>Режим определения MAC</h2>
+            <div class="filter-pills segmented-2" id="wolModeSwitch">
+              <button type="button" class="pill active" data-wol-mode="auto">Автоматический</button>
+              <button type="button" class="pill" data-wol-mode="manual">Ручной ввод</button>
+            </div>
+            <p class="subtitle" id="wolModeHint">При подключении по SSH панель автоматически определяет физический MAC-адрес сервера и сохраняет его.</p>
+          </div>
+
+          <div class="panel settings-card">
+            <h2>Ручной ввод и пробуждение</h2>
+            <form id="wolManualForm" class="wol-form">
+              <label class="field">
+                <span>Сервер</span>
+                <select class="input mono" id="wolServerSelect"></select>
+              </label>
+              <label class="field">
+                <span>MAC-адрес</span>
+                <div class="input-group">
+                  <input type="text" class="input mono" id="wolMacInput" placeholder="AA:BB:CC:DD:EE:FF" />
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnWolDetectForSelected">Определить MAC</button>
+                </div>
+              </label>
+              <div class="form-row-2">
+                <label class="field">
+                  <span>Broadcast IP (необяз.)</span>
+                  <input type="text" class="input mono" id="wolBroadcastInput" placeholder="Авто (255.255.255.255)" />
+                </label>
+                <label class="field">
+                  <span>Порт</span>
+                  <input type="number" class="input mono" id="wolPortInput" value="9" min="1" max="65535" />
+                </label>
+              </div>
+              <div class="wol-form-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="btnWolSaveMac">Сохранить MAC</button>
+                <button type="submit" class="btn btn-primary btn-sm" id="btnWolSendManual">⚡ Разбудить</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="panel settings-card settings-card-wide">
+            <h2>Сохранённые серверы (WoL)</h2>
+            <div class="card-list-inner" id="wolServersList">
+              <div class="empty-inline">Нет сохранённых серверов</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- View: Settings -->
       <section class="view" id="view-settings">
         <div class="view-header">
@@ -419,7 +478,7 @@
                 <input type="file" id="inpImportServers" accept=".json,application/json" class="hidden" />
               </div>
             </div>
-            <div class="meta-row"><span>Версия Android</span><span class="mono" id="setVersionLabel">v1.0.2</span></div>
+            <div class="meta-row"><span>Версия Android</span><span class="mono" id="setVersionLabel">v1.1.0</span></div>
           </div>
 
           <div class="panel settings-card settings-card-wide">
@@ -506,15 +565,18 @@
           <span>🔑 Пароли</span>
           <span class="nav-count mono" id="navPassCount">0</span>
         </button>
+        <button type="button" class="sheet-nav-btn nav-item" data-view="wol">
+          <span>⚡ Wake-on-LAN</span>
+        </button>
         <button type="button" class="sheet-nav-btn nav-item" data-view="settings">
-          <span>🛠 Настройки и диагностика</span>
+          <span>🛠 Настройки</span>
         </button>
       </div>
       <div class="sheet-meta">
         <div class="meta-row"><span>ОС</span><span class="mono" id="railOs">—</span></div>
         <div class="meta-row"><span>Ядро</span><span class="mono" id="railKernel">—</span></div>
         <div class="meta-row"><span>Load</span><span class="mono" id="railLoad">—</span></div>
-        <div class="meta-row"><span>Версия</span><span class="mono" id="railVersion">v1.0.2</span></div>
+        <div class="meta-row"><span>Версия</span><span class="mono" id="railVersion">v1.1.0</span></div>
       </div>
     </div>
   </div>
@@ -591,18 +653,10 @@
           <span>Пароль SSH (пусто при входе по ключу)</span>
           <input type="password" class="input" id="inpPass" placeholder="••••••••" autocomplete="current-password" />
         </label>
-        <label class="field">
-          <span>MAC-адрес для Wake-on-LAN (определяется при SSH-входе)</span>
-          <div class="input-group">
-            <input type="text" class="input mono" id="inpMac" placeholder="AA:BB:CC:DD:EE:FF" />
-            <button type="button" class="btn btn-secondary btn-sm" id="btnDetectMac">Определить</button>
-          </div>
-        </label>
         <div class="key-hint mono" id="keyHint">Проверка SSH-ключей...</div>
         <div class="error-box hidden" id="connectError"></div>
         <div class="modal-foot">
           <button type="button" class="btn btn-ghost" id="btnDisconnect" style="display:none">Отключиться</button>
-          <button type="button" class="btn btn-secondary" id="btnWakeModal">⚡ Разбудить</button>
           <button type="button" class="btn btn-secondary" id="btnSaveServer">Сохранить</button>
           <button type="button" class="btn btn-secondary" id="btnInstallSshKey">Установить ключ</button>
           <button type="submit" class="btn btn-primary" id="btnDoConnect">Подключиться</button>
