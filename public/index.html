@@ -76,6 +76,7 @@
         <button class="btn btn-danger btn-sm hidden" id="btnAlertBadge" title="Нажмите, чтобы посмотреть детали">⚠ 0</button>
         <button class="btn btn-ghost" id="btnLiveToggle" title="Автообновление телеметрии каждые 2 сек">Live: ВКЛ</button>
         <button class="btn btn-ghost" id="btnRefresh" title="Обновить данные">Обновить</button>
+        <button class="btn btn-secondary hidden" id="btnWakeServer" title="Разбудить сервер по локальной сети (Wake-on-LAN)">⚡ Разбудить</button>
         <button class="btn btn-primary" id="btnConnectModal">Подключить SSH</button>
       </div>
     </header>
@@ -131,7 +132,7 @@
             <div class="meta-row"><span>ОС</span><span class="mono" id="railOs">—</span></div>
             <div class="meta-row"><span>Ядро</span><span class="mono" id="railKernel">—</span></div>
             <div class="meta-row"><span>Load</span><span class="mono" id="railLoad">—</span></div>
-            <div class="meta-row"><span>Версия</span><span class="mono" id="railVersion">v1.4.8</span></div>
+            <div class="meta-row"><span>Версия</span><span class="mono" id="railVersion">v1.4.9</span></div>
           </div>
         </div>
       </aside>
@@ -556,7 +557,7 @@
 
             <div class="panel settings-card">
               <h2>О программе и обновления</h2>
-              <div class="meta-row"><span>Текущая версия</span><span class="mono" id="setVersionLabel">v1.4.8</span></div>
+              <div class="meta-row"><span>Текущая версия</span><span class="mono" id="setVersionLabel">v1.4.9</span></div>
               <div class="meta-row"><span>Репозиторий</span><a class="site-url mono" href="https://github.com/dz633187-star/terminator-panel" target="_blank" rel="noopener">GitHub</a></div>
               <div class="key-hint mono" id="setUpdateStatus">Нажмите «Проверить обновления»</div>
               <div class="hidden" id="updateProgressWrap" style="display:flex;flex-direction:column;gap:6px">
@@ -776,10 +777,18 @@
           <span>Пароль SSH (оставьте пустым, если вход по ключу)</span>
           <input type="password" class="input" id="inpPass" placeholder="••••••••" autocomplete="current-password" />
         </label>
+        <label class="field">
+          <span>MAC-адрес для Wake-on-LAN (определяется автоматически при SSH-входе)</span>
+          <div class="input-group">
+            <input type="text" class="input mono" id="inpMac" placeholder="AA:BB:CC:DD:EE:FF" />
+            <button type="button" class="btn btn-secondary btn-sm" id="btnDetectMac" title="Вытянуть MAC-адрес сервера по SSH или ARP">Определить</button>
+          </div>
+        </label>
         <div class="key-hint mono" id="keyHint">Проверка локальных SSH-ключей...</div>
         <div class="error-box hidden" id="connectError"></div>
         <div class="modal-foot">
           <button type="button" class="btn btn-ghost" id="btnDisconnect" style="display:none">Отключиться</button>
+          <button type="button" class="btn btn-secondary" id="btnWakeModal" title="Отправить Wake-on-LAN пакет на указанный MAC">⚡ Разбудить</button>
           <button type="button" class="btn btn-secondary" id="btnSaveServer">Сохранить</button>
           <button type="button" class="btn btn-secondary" id="btnInstallSshKey" title="Создать ключ и прописать на сервер для автовхода">Установить ключ</button>
           <button type="submit" class="btn btn-primary" id="btnDoConnect">Подключиться</button>

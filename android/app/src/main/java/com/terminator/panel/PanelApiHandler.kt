@@ -6,7 +6,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
 import java.net.URL
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
@@ -24,7 +29,7 @@ class PanelApiHandler(
     private val ssh: SshManager
 ) {
     companion object {
-        const val APP_VERSION = "1.0.1"
+        const val APP_VERSION = "1.0.2"
         const val GITHUB_REPO = "dz633187-star/terminator-panel"
     }
 
@@ -76,6 +81,8 @@ class PanelApiHandler(
                 m == "POST" && p == "/api/sftp/mkdir" -> handleSftpMkdir(req)
                 m == "POST" && p == "/api/sftp/delete" -> handleSftpDelete(req)
                 m == "GET" && p == "/api/services" -> handleServicesList(req)
+                m == "POST" && p == "/api/wol/detect" -> handleWolDetect(req)
+                m == "POST" && p == "/api/wol/wake" -> handleWolWake(req)
                 m == "POST" && p.startsWith("/api/services/") -> {
                     val rest = p.removePrefix("/api/services/").split("/")
                     if (rest.size == 2) handleServiceAction(req, rest[0], rest[1])
@@ -993,6 +1000,11 @@ class PanelApiHandler(
         val port = body.optInt("port", 22).let { if (it > 0) it else 22 }
         val name = body.optString("name").trim().ifEmpty { "$username@$host" }
         val password = body.optString("password", "")
+        val hasMac = body.has("mac")
+        val cleanMac: String? = if (hasMac) {
+            val rawMac = body.optString("mac", "").trim()
+            if (rawMac.isEmpty()) "" else normalizeMac(rawMac) ?: return errJson(400, "Некорректный MAC-адрес (пример: AA:BB:CC:DD:EE:FF)")
+        } else null
         val id = body.optString("id").trim()
         val setActive = if (body.has("setActive")) body.optBoolean("setActive", true) else true
 
@@ -1018,6 +1030,7 @@ class PanelApiHandler(
                 .put("username", username)
                 .put("updatedAt", nowIso())
             if (password.isNotEmpty()) found.put("password", password)
+            if (cleanMac != null) found.put("mac", cleanMac)
             found
         } else {
             val created = JSONObject()
@@ -1027,6 +1040,7 @@ class PanelApiHandler(
                 .put("port", port)
                 .put("username", username)
                 .put("password", password)
+                .put("mac", cleanMac ?: "")
                 .put("updatedAt", nowIso())
             val next = JSONArray().apply {
                 put(created)
@@ -1083,6 +1097,7 @@ class PanelApiHandler(
             if (h.isEmpty() || u.isEmpty()) continue
             val p = raw.optInt("port", 22).let { if (it > 0) it else 22 }
             if (!seen.add("$h|$p|$u")) continue
+            val macNorm = normalizeMac(raw.optString("mac", "")) ?: ""
             items.put(
                 JSONObject()
                     .put("id", newId())
@@ -1091,6 +1106,7 @@ class PanelApiHandler(
                     .put("port", p)
                     .put("username", u)
                     .put("password", raw.optString("password", ""))
+                    .put("mac", macNorm)
                     .put("updatedAt", raw.optString("updatedAt").ifBlank { nowIso() })
             )
             added++
@@ -1106,6 +1122,218 @@ class PanelApiHandler(
                 .put("total", items.length())
                 .put("activeId", data.opt("activeId"))
                 .put("items", items)
+        )
+    }
+
+    // --- Wake-on-LAN (WoL) ---
+    private fun normalizeMac(raw: String?): String? {
+        val cleaned = (raw ?: "").trim().replace(Regex("[:\\-.\\s]"), "").lowercase(Locale.US)
+        if (cleaned.isEmpty()) return ""
+        if (!Regex("^[0-9a-f]{12}$").matches(cleaned)) return null
+        if (cleaned == "000000000000" || cleaned == "ffffffffffff") return null
+        return cleaned.chunked(2).joinToString(":")
+    }
+
+    private fun buildWolPacket(mac: String): ByteArray {
+        val norm = normalizeMac(mac)
+        require(!norm.isNullOrEmpty()) { "Некорректный MAC-адрес" }
+        val hex = norm.replace(":", "")
+        val macBytes = ByteArray(6) { idx ->
+            hex.substring(idx * 2, idx * 2 + 2).toInt(16).toByte()
+        }
+        val packet = ByteArray(102)
+        for (i in 0 until 6) packet[i] = 0xFF.toByte()
+        for (i in 0 until 16) {
+            System.arraycopy(macBytes, 0, packet, 6 + i * 6, 6)
+        }
+        return packet
+    }
+
+    private fun sendWolMagicPacket(mac: String, broadcastOverride: String = "", portOverride: Int = 0): Pair<Int, List<String>> {
+        val packet = buildWolPacket(mac)
+        val ports = ArrayList<Int>().apply {
+            add(9)
+            add(7)
+            if (portOverride in 1..65535 && portOverride != 9 && portOverride != 7) add(portOverride)
+        }
+        val cleanOverride = broadcastOverride.trim()
+        val sentTargets = LinkedHashSet<String>()
+        var sentCount = 0
+
+        try {
+            val ifaces = NetworkInterface.getNetworkInterfaces()
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                val up = try { iface.isUp && !iface.isLoopback } catch (_: Exception) { false }
+                if (!up) continue
+                for (ifAddr in iface.interfaceAddresses) {
+                    val addr = ifAddr.address
+                    if (addr !is Inet4Address || addr.isLoopbackAddress || addr.isLinkLocalAddress) continue
+                    val targets = LinkedHashSet<InetAddress>()
+                    ifAddr.broadcast?.let { targets.add(it) }
+                    targets.add(InetAddress.getByName("255.255.255.255"))
+                    if (cleanOverride.isNotEmpty()) {
+                        try { targets.add(InetAddress.getByName(cleanOverride)) } catch (_: Exception) {}
+                    }
+                    for (target in targets) {
+                        for (port in ports) {
+                            try {
+                                DatagramSocket(0, addr).use { sock ->
+                                    sock.broadcast = true
+                                    sock.send(DatagramPacket(packet, packet.size, target, port))
+                                    sentCount++
+                                    sentTargets.add("${target.hostAddress}:$port")
+                                }
+                            } catch (_: Exception) {}
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+
+        if (sentCount == 0) {
+            val fallbackTargets = LinkedHashSet<String>()
+            if (cleanOverride.isNotEmpty()) fallbackTargets.add(cleanOverride)
+            fallbackTargets.add("255.255.255.255")
+            for (targetStr in fallbackTargets) {
+                for (port in ports) {
+                    try {
+                        val target = InetAddress.getByName(targetStr)
+                        DatagramSocket().use { sock ->
+                            sock.broadcast = true
+                            sock.send(DatagramPacket(packet, packet.size, target, port))
+                            sentCount++
+                            sentTargets.add("${target.hostAddress}:$port")
+                        }
+                    } catch (_: Exception) {}
+                }
+            }
+        }
+
+        if (sentCount == 0) {
+            throw RuntimeException("Не удалось отправить Wake-on-LAN пакет ни через один сетевой интерфейс")
+        }
+        return Pair(sentCount, sentTargets.toList())
+    }
+
+    private fun handleWolDetect(req: HttpRequest): HttpResponse {
+        val body = parseBody(req)
+        val sessionId = getSessionId(req, body)
+        val session = ssh.getSession(sessionId)
+        if (!session.connected || session.session?.isConnected != true) {
+            return errJson(404, "Подключитесь по SSH для автоопределения MAC или укажите MAC вручную")
+        }
+
+        val targetHost = body.optString("host").trim().ifEmpty { session.host }
+        val safeHost = targetHost.replace(Regex("[^a-zA-Z0-9._:-]"), "")
+        val cmd = listOf(
+            "HOST=\"$safeHost\"",
+            "is_virt() { case \"\$1\" in lo|docker*|br-*|veth*|tun*|tap*|wg*|virbr*|tailscale*) return 0;; *) return 1;; esac; }",
+            "IFACE=\"\"",
+            "if [ -n \"\$HOST\" ] && command -v ip >/dev/null 2>&1; then IFACE=\$(ip -o -4 addr show 2>/dev/null | awk -v h=\"\$HOST/\" 'index(\$0, h){print \$2; exit}'); fi",
+            "if [ -n \"\$IFACE\" ] && is_virt \"\$IFACE\"; then IFACE=\"\"; fi",
+            "if [ -z \"\$IFACE\" ] && command -v ip >/dev/null 2>&1; then CAND=\$(ip -o route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if(\$i==\"dev\"){print \$(i+1); exit}}'); if [ -n \"\$CAND\" ] && ! is_virt \"\$CAND\"; then IFACE=\"\$CAND\"; fi; fi",
+            "if [ -z \"\$IFACE\" ]; then for p in /sys/class/net/*; do n=\${p##*/}; is_virt \"\$n\" && continue; [ -e \"\$p/device\" ] || continue; state=\$(cat \"\$p/operstate\" 2>/dev/null); addr=\$(cat \"\$p/address\" 2>/dev/null); case \"\$addr\" in \"\"|00:00:00:00:00:00) continue;; esac; IFACE=\"\$n\"; [ \"\$state\" = \"up\" ] && break; done; fi",
+            "if [ -z \"\$IFACE\" ]; then for p in /sys/class/net/*; do n=\${p##*/}; is_virt \"\$n\" && continue; addr=\$(cat \"\$p/address\" 2>/dev/null); case \"\$addr\" in \"\"|00:00:00:00:00:00) continue;; esac; IFACE=\"\$n\"; break; done; fi",
+            "MAC=\"\"",
+            "if [ -n \"\$IFACE\" ] && [ -r \"/sys/class/net/\$IFACE/address\" ]; then MAC=\$(cat \"/sys/class/net/\$IFACE/address\" 2>/dev/null); fi",
+            "echo \"IFACE=\$IFACE\"",
+            "echo \"MAC=\$MAC\""
+        ).joinToString("; ")
+
+        val out = ssh.exec(cmd, 8000, sessionId)
+        var iface = ""
+        var macRaw = ""
+        for (line in out.stdout.split('\n')) {
+            if (line.startsWith("IFACE=")) iface = line.removePrefix("IFACE=").trim()
+            else if (line.startsWith("MAC=")) macRaw = line.removePrefix("MAC=").trim()
+        }
+        val normMac = normalizeMac(macRaw)
+        if (normMac.isNullOrEmpty()) {
+            return errJson(404, "Не удалось определить MAC-адрес на сервере")
+        }
+
+        val save = if (body.has("save")) body.optBoolean("save", true) else true
+        val serverId = body.optString("serverId").trim()
+        val cleanPort = body.optInt("port", session.port).let { if (it > 0) it else 22 }
+        val cleanUser = body.optString("username").trim().ifEmpty { session.username }
+
+        val data = store.readServers()
+        val items = data.optJSONArray("items") ?: JSONArray()
+        var savedItem: JSONObject? = null
+        if (save) {
+            var found: JSONObject? = null
+            if (serverId.isNotEmpty()) {
+                for (i in 0 until items.length()) {
+                    val s = items.optJSONObject(i) ?: continue
+                    if (s.optString("id") == serverId) { found = s; break }
+                }
+            }
+            if (found == null && targetHost.isNotEmpty() && cleanUser.isNotEmpty()) {
+                for (i in 0 until items.length()) {
+                    val s = items.optJSONObject(i) ?: continue
+                    if (s.optString("host") == targetHost && s.optInt("port", 22) == cleanPort && s.optString("username") == cleanUser) {
+                        found = s
+                        break
+                    }
+                }
+            }
+            if (found == null && targetHost.isNotEmpty()) {
+                val matches = ArrayList<JSONObject>()
+                for (i in 0 until items.length()) {
+                    val s = items.optJSONObject(i) ?: continue
+                    if (s.optString("host") == targetHost) matches.add(s)
+                }
+                if (matches.size == 1) found = matches[0]
+            }
+            if (found != null) {
+                found.put("mac", normMac).put("updatedAt", nowIso())
+                store.writeServers(data)
+                savedItem = found
+            }
+        }
+
+        store.recordLog("info", "wol", "Detected MAC $normMac via ssh${if (iface.isNotEmpty()) " ($iface)" else ""}")
+        return okJson(
+            JSONObject()
+                .put("mac", normMac)
+                .put("iface", iface)
+                .put("source", "ssh")
+                .put("saved", savedItem != null)
+                .put("item", savedItem ?: JSONObject.NULL)
+                .put("items", items)
+        )
+    }
+
+    private fun handleWolWake(req: HttpRequest): HttpResponse {
+        val body = parseBody(req)
+        var rawMac = body.optString("mac").trim()
+        val serverId = body.optString("serverId").trim()
+        if (rawMac.isEmpty() && serverId.isNotEmpty()) {
+            val items = store.readServers().optJSONArray("items") ?: JSONArray()
+            for (i in 0 until items.length()) {
+                val s = items.optJSONObject(i) ?: continue
+                if (s.optString("id") == serverId) {
+                    rawMac = s.optString("mac").trim()
+                    break
+                }
+            }
+        }
+        if (rawMac.isEmpty()) return errJson(400, "Укажите MAC-адрес сервера")
+        val cleanMac = normalizeMac(rawMac) ?: return errJson(400, "Некорректный MAC-адрес (пример: AA:BB:CC:DD:EE:FF)")
+
+        val broadcast = body.optString("broadcast", "").trim()
+        val port = body.optInt("port", 0)
+        val (sentCount, targets) = sendWolMagicPacket(cleanMac, broadcast, port)
+        store.recordLog("info", "wol", "Sent WoL magic packet to $cleanMac ($sentCount packets)")
+
+        val targetsArr = JSONArray()
+        for (t in targets) targetsArr.put(t)
+        return okJson(
+            JSONObject()
+                .put("mac", cleanMac)
+                .put("sentCount", sentCount)
+                .put("targets", targetsArr)
         )
     }
 
