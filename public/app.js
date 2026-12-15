@@ -364,7 +364,11 @@ function renderSavedServers() {
   renderWolView();
 }
 
+let tabDragState = null;
+let suppressTabClickUntil = 0;
+
 function renderDeviceTabs() {
+  if (tabDragState?.dragging) return;
   const list = $('#deviceTabsList');
   if (!list) return;
   if (state.deviceTabs.length === 0) {
@@ -385,6 +389,23 @@ function renderDeviceTabs() {
       </div>`;
     })
     .join('');
+}
+
+function saveCurrentTabSnapshot() {
+  const cur = getDeviceTab(state.activeDeviceTabId);
+  if (!cur) return;
+  cur.connected = state.connected;
+  cur.telemetry = state.telemetry;
+  cur.sites = state.sites;
+  cur.siteChecks = state.siteChecks;
+  cur.containers = state.containers;
+  cur.images = state.images;
+  cur.services = state.services;
+  cur.sftpPath = state.sftpPath;
+  cur.sftpItems = state.sftpItems;
+  cur.history = state.history;
+  cur.lastNet = state.lastNet;
+  cur.activeTermId = state.activeTermId;
 }
 
 function syncActiveDeviceTab(srv) {
@@ -554,7 +575,7 @@ function fillServerForm(srv) {
     $('#inpPass').value = '';
     return;
   }
-  $('#inpServerName').value = srv.name || '';
+  $('#inpServerName').value = srv.name || srv.title || '';
   $('#inpHost').value = srv.host || '';
   $('#inpPort').value = srv.port || 22;
   $('#inpUser').value = srv.username || '';
@@ -2445,9 +2466,6 @@ $('#btnDeleteSavedServer').addEventListener('click', async () => {
   }
 });
 
-let tabDragState = null;
-let suppressTabClickUntil = 0;
-
 function persistDeviceTabsOrder() {
   const ids = state.deviceTabs.map((t) => t.serverId).filter(Boolean);
   if (ids.length < 2) return;
@@ -2683,7 +2701,7 @@ async function checkAppUpdate(manual = false) {
       statusEl.textContent = `Доступна новая версия: v${res.latestVersion}`;
     } else {
       state.updateInfo = null;
-      statusEl.textContent = `Установлена актуальная версия (v${res.currentVersion || '1.5.0'})`;
+      statusEl.textContent = `Установлена актуальная версия (v${res.currentVersion || '1.5.1'})`;
       if (manual) toast('У вас последняя версия');
     }
   } catch (err) {

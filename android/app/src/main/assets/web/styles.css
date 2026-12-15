@@ -1062,7 +1062,7 @@ select.input { text-overflow: ellipsis; }
 }
 
 .device-tab {
-  touch-action: pan-y;
+  touch-action: manipulation;
 }
 .device-tab.dragging {
   opacity: 0.92;

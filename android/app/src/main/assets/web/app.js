@@ -407,7 +407,11 @@ function renderSavedServers() {
   renderWolView();
 }
 
+let tabDragState = null;
+let suppressTabClickUntil = 0;
+
 function renderDeviceTabs() {
+  if (tabDragState?.dragging) return;
   const list = $('#deviceTabsList');
   if (!list) return;
   list.innerHTML = state.deviceTabs
@@ -598,9 +602,6 @@ function closeDeviceTab(tabId) {
   }
 }
 
-let tabDragState = null;
-let suppressTabClickUntil = 0;
-
 function persistDeviceTabsOrder() {
   const ids = state.deviceTabs.map((t) => t.serverId).filter(Boolean);
   if (ids.length < 2) return;
@@ -620,20 +621,42 @@ $('#deviceTabsList').addEventListener('pointerdown', (e) => {
   if (e.target.closest('.device-tab-close')) return;
   const tabEl = e.target.closest('.device-tab');
   if (!tabEl || state.deviceTabs.length < 2) return;
-  tabDragState = {
+  const isTouch = e.pointerType === 'touch';
+  const dragObj = {
     tabId: tabEl.dataset.dtab,
     tabEl,
     listEl: $('#deviceTabsList'),
     startX: e.clientX,
+    startY: e.clientY,
+    isTouch,
+    armed: !isTouch,
+    holdTimer: null,
     dragging: false,
     moved: false,
   };
+  if (isTouch) {
+    dragObj.holdTimer = setTimeout(() => {
+      if (tabDragState !== dragObj) return;
+      dragObj.armed = true;
+      dragObj.dragging = true;
+      dragObj.tabEl.classList.add('dragging');
+    }, 220);
+  }
+  tabDragState = dragObj;
 });
 
 window.addEventListener('pointermove', (e) => {
   if (!tabDragState) return;
-  const { tabEl, listEl, startX } = tabDragState;
+  const { tabEl, listEl, startX, startY } = tabDragState;
   const dx = e.clientX - startX;
+  const dy = e.clientY - startY;
+  if (!tabDragState.armed) {
+    if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+      if (tabDragState.holdTimer) clearTimeout(tabDragState.holdTimer);
+      tabDragState = null;
+    }
+    return;
+  }
   if (!tabDragState.dragging) {
     if (Math.abs(dx) < 8) return;
     tabDragState.dragging = true;
@@ -668,7 +691,8 @@ window.addEventListener('pointermove', (e) => {
 
 function finishTabDrag() {
   if (!tabDragState) return;
-  const { dragging, moved, tabEl } = tabDragState;
+  const { dragging, moved, tabEl, holdTimer } = tabDragState;
+  if (holdTimer) clearTimeout(holdTimer);
   tabDragState = null;
   if (!dragging) return;
   tabEl.classList.remove('dragging');
@@ -726,7 +750,7 @@ function fillServerForm(srv) {
     $('#inpPass').value = '';
     return;
   }
-  $('#inpServerName').value = srv.name || '';
+  $('#inpServerName').value = srv.name || srv.title || '';
   $('#inpHost').value = srv.host || '';
   $('#inpPort').value = srv.port || 22;
   $('#inpUser').value = srv.username || '';
@@ -2672,7 +2696,7 @@ function formatDiagnosticsText(d) {
   lines.push(`Сформирован: ${d.generatedAt}`);
   lines.push('');
   lines.push('[Приложение]');
-  lines.push(`Версия: v${d.app?.version || '1.1.0'} (${d.app?.runtimeMode || 'android'})`);
+  lines.push(`Версия: v${d.app?.version || '1.1.1'} (${d.app?.runtimeMode || 'android'})`);
   lines.push(`Папка данных: ${d.app?.dataDir || '?'}`);
   lines.push(`Локальный порт: ${d.app?.port || '?'} | Аптайм: ${d.app?.uptimeSec ?? 0} сек | JVM RAM: ${d.app?.usedMemMb ?? 0}/${d.app?.maxMemMb ?? 0} MB`);
   lines.push('');
@@ -2723,7 +2747,7 @@ async function runDiagnostics() {
     const serverErrors = (d.logs || []).filter((l) => l.level === 'error').length;
     const totalErrors = serverErrors + state.clientErrors.length;
 
-    setDiagChip('#diagChipEnv', `v${d.app?.version || '1.1.0'} (Android)`, 'ok');
+    setDiagChip('#diagChipEnv', `v${d.app?.version || '1.1.1'} (Android)`, 'ok');
     setDiagChip('#diagChipGithub', gh.ok ? `OK (${gh.latencyMs}ms)` : `Ошибка (${gh.error || '?'})`, gh.ok ? 'ok' : 'bad');
     if (ping.skipped) setDiagChip('#diagChipSsh', 'Не подключено', 'warn');
     else setDiagChip('#diagChipSsh', ping.ok ? `OK (${ping.latencyMs}ms)` : `Ошибка (${ping.error || '?'})`, ping.ok ? 'ok' : 'bad');
