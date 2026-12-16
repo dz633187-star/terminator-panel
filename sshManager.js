@@ -1,8 +1,75 @@
 const fs = require('fs');
 const os = require('os');
+const net = require('net');
 const path = require('path');
 const { execFile } = require('child_process');
 const { Client } = require('ssh2');
+
+function tcpProbe(host, port, timeoutMs = 1800) {
+  return new Promise((resolve) => {
+    const cleanHost = String(host || '').trim();
+    const targetPort = Number(port) || 22;
+    if (!cleanHost) return resolve({ ok: false, latencyMs: Infinity });
+    const started = Date.now();
+    const socket = net.createConnection({ host: cleanHost, port: targetPort });
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      socket.removeAllListeners();
+      try { socket.destroy(); } catch (_) {}
+      resolve({ ok, latencyMs: Date.now() - started });
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+  });
+}
+
+async function resolveBestHost(primaryHost, secondaryHost, port, timeoutMs = 1800) {
+  const h1 = String(primaryHost || '').trim();
+  const h2 = String(secondaryHost || '').trim();
+  if (!h1) return h2;
+  if (!h2 || h2 === h1) return h1;
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let h1Done = false;
+    let h2Done = false;
+    let h1Ok = false;
+    let h2Ok = false;
+    let graceTimer = null;
+
+    const done = (chosen) => {
+      if (settled) return;
+      settled = true;
+      if (graceTimer) clearTimeout(graceTimer);
+      resolve(chosen);
+    };
+
+    tcpProbe(h1, port, timeoutMs).then((res) => {
+      h1Done = true;
+      h1Ok = res.ok;
+      if (res.ok) return done(h1);
+      if (h2Done) return done(h2Ok ? h2 : h1);
+    });
+
+    tcpProbe(h2, port, timeoutMs).then((res) => {
+      h2Done = true;
+      h2Ok = res.ok;
+      if (res.ok) {
+        if (h1Done && !h1Ok) return done(h2);
+        // Give primary (LAN) IP a brief 60ms grace window if both are reachable simultaneously
+        graceTimer = setTimeout(() => {
+          if (!h1Ok) done(h2);
+        }, 60);
+        return;
+      }
+      if (h1Done) return done(h1);
+    });
+  });
+}
 
 class SSHSession {
   constructor(id) {
@@ -17,6 +84,8 @@ class SSHSession {
     this.prevCpuStat = null;
     this.config = {
       host: process.env.SSH_HOST || '',
+      primaryHost: process.env.SSH_HOST || '',
+      host2: process.env.SSH_HOST2 || '',
       port: Number(process.env.SSH_PORT || 22),
       username: process.env.SSH_USER || '',
     };
@@ -56,6 +125,8 @@ class SSHManager {
       connected: s.connected,
       connecting: s.connecting,
       host: s.config.host,
+      primaryHost: s.config.primaryHost || s.config.host,
+      host2: s.config.host2 || '',
       port: s.config.port,
       username: s.config.username,
       availableKeys: this.getAvailableKeys().map((p) => path.basename(p)),
@@ -84,9 +155,14 @@ class SSHManager {
     s.prevCpuStat = null;
   }
 
-  connect({ sessionId = 'default', host, port, username, password, passphrase, useKey = true, forceReconnect = false } = {}) {
+  async connect({ sessionId = 'default', host, host2, port, username, password, passphrase, useKey = true, forceReconnect = false } = {}) {
     const s = this.getSession(sessionId);
-    const targetHost = host ? host.trim() : s.config.host;
+    const targetPrimary = host !== undefined && host !== null && String(host).trim() !== ''
+      ? String(host).trim()
+      : (s.config.primaryHost || s.config.host);
+    const targetHost2 = host2 !== undefined && host2 !== null
+      ? String(host2).trim()
+      : (host !== undefined ? '' : (s.config.host2 || ''));
     const targetPort = Number(port) || s.config.port || 22;
     const targetUser = username ? username.trim() : s.config.username;
 
@@ -94,7 +170,8 @@ class SSHManager {
       !forceReconnect &&
       s.connected &&
       s.client &&
-      s.config.host === targetHost &&
+      (s.config.primaryHost || s.config.host) === targetPrimary &&
+      (s.config.host2 || '') === targetHost2 &&
       s.config.port === targetPort &&
       s.config.username === targetUser
     ) {
@@ -105,15 +182,20 @@ class SSHManager {
       !forceReconnect &&
       s.connecting &&
       s.connectingPromise &&
-      s.config.host === targetHost &&
+      (s.config.primaryHost || s.config.host) === targetPrimary &&
+      (s.config.host2 || '') === targetHost2 &&
       s.config.port === targetPort &&
       s.config.username === targetUser
     ) {
       return s.connectingPromise;
     }
 
+    const targetHost = await resolveBestHost(targetPrimary, targetHost2, targetPort);
+
     this.disconnect(sessionId);
 
+    s.config.primaryHost = targetPrimary;
+    s.config.host2 = targetHost2;
     s.config.host = targetHost;
     s.config.port = targetPort;
     s.config.username = targetUser;
@@ -123,6 +205,8 @@ class SSHManager {
 
     const connectConfig = {
       host: s.config.host,
+      primaryHost: s.config.primaryHost || s.config.host,
+      host2: s.config.host2 || '',
       port: s.config.port,
       username: s.config.username,
       readyTimeout: 15000,
@@ -249,12 +333,12 @@ class SSHManager {
     });
   }
 
-  async installPublicKey({ sessionId = 'default', host, port, username, password }) {
+  async installPublicKey({ sessionId = 'default', host, host2, port, username, password }) {
     const s = this.getSession(sessionId);
     const { pubKey } = await this.ensureLocalKeyPair();
     if (!s.connected) {
       if (!password) throw new Error('Для установки ключа введите пароль SSH');
-      await this.connect({ sessionId, host, port, username, password, useKey: false });
+      await this.connect({ sessionId, host, host2, port, username, password, useKey: false });
     }
     const safePub = pubKey.replace(/'/g, "'\\''");
     const cmd = [

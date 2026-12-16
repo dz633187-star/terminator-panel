@@ -14,10 +14,15 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 class NotConnectedException : Exception("NOT_CONNECTED")
@@ -34,6 +39,8 @@ class SshSessionState(val id: String) {
     @Volatile var connecting: Boolean = false
     @Volatile var lastError: String? = null
     @Volatile var host: String = ""
+    @Volatile var primaryHost: String = ""
+    @Volatile var host2: String = ""
     @Volatile var port: Int = 22
     @Volatile var username: String = ""
     @Volatile var staticInfo: JSONObject? = null
@@ -71,6 +78,8 @@ class SshManager(private val store: DataStore) {
             put("connected", s.connected && (s.session?.isConnected == true))
             put("connecting", s.connecting)
             put("host", s.host)
+            put("primaryHost", s.primaryHost.ifBlank { s.host })
+            put("host2", s.host2)
             put("port", s.port)
             put("username", s.username)
             put("availableKeys", keysArr)
@@ -101,9 +110,72 @@ class SshManager(private val store: DataStore) {
         } catch (_: Exception) {}
     }
 
+    private fun tcpProbe(host: String, port: Int, timeoutMs: Int = 1800): Boolean {
+        val cleanHost = host.trim()
+        if (cleanHost.isEmpty()) return false
+        return try {
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress(cleanHost, port), timeoutMs)
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun resolveBestHost(primaryHost: String, secondaryHost: String, port: Int, timeoutMs: Int = 1800): String {
+        val h1 = primaryHost.trim()
+        val h2 = secondaryHost.trim()
+        if (h1.isEmpty()) return h2
+        if (h2.isEmpty() || h2 == h1) return h1
+
+        val chosen = AtomicReference<String?>(null)
+        val h1Done = AtomicBoolean(false)
+        val h2Done = AtomicBoolean(false)
+        val h1Ok = AtomicBoolean(false)
+        val h2Ok = AtomicBoolean(false)
+        val latch = CountDownLatch(1)
+
+        thread(name = "ssh-probe-1") {
+            val ok = tcpProbe(h1, port, timeoutMs)
+            h1Ok.set(ok)
+            h1Done.set(true)
+            if (ok && chosen.compareAndSet(null, h1)) {
+                latch.countDown()
+            } else if (!ok && h2Done.get()) {
+                chosen.compareAndSet(null, if (h2Ok.get()) h2 else h1)
+                latch.countDown()
+            }
+        }
+
+        thread(name = "ssh-probe-2") {
+            val ok = tcpProbe(h2, port, timeoutMs)
+            h2Ok.set(ok)
+            h2Done.set(true)
+            if (ok) {
+                if (!h1Done.get()) {
+                    try { Thread.sleep(60) } catch (_: InterruptedException) {}
+                }
+                if (!h1Ok.get()) {
+                    chosen.compareAndSet(null, h2)
+                    latch.countDown()
+                }
+            } else if (h1Done.get()) {
+                chosen.compareAndSet(null, if (h1Ok.get()) h1 else h1)
+                latch.countDown()
+            }
+        }
+
+        try {
+            latch.await((timeoutMs + 250).toLong(), TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {}
+        return chosen.get() ?: h1
+    }
+
     fun connect(
         sessionId: String = "default",
         host: String?,
+        host2: String? = null,
         port: Int?,
         username: String?,
         password: String?,
@@ -113,26 +185,38 @@ class SshManager(private val store: DataStore) {
     ): JSONObject {
         val s = getSession(sessionId)
         synchronized(s.connectLock) {
-            val targetHost = if (!host.isNullOrBlank()) host.trim() else s.host
+            val targetPrimary = if (!host.isNullOrBlank()) host.trim() else s.primaryHost.ifBlank { s.host }
+            val targetHost2 = when {
+                host2 != null -> host2.trim()
+                !host.isNullOrBlank() -> ""
+                else -> s.host2
+            }
             val targetPort = if (port != null && port > 0) port else s.port
             val targetUser = if (!username.isNullOrBlank()) username.trim() else s.username
 
             if (!forceReconnect && s.connected && s.session?.isConnected == true &&
-                s.host == targetHost && s.port == targetPort && s.username == targetUser
+                s.primaryHost.ifBlank { s.host } == targetPrimary &&
+                s.host2 == targetHost2 &&
+                s.port == targetPort &&
+                s.username == targetUser
             ) {
                 return getStatusJson(sessionId)
             }
 
-            disconnect(sessionId)
-
-            s.host = targetHost
-            s.port = targetPort
-            s.username = targetUser
-
-            if (s.host.isBlank() || s.username.isBlank()) {
+            if (targetPrimary.isBlank() || targetUser.isBlank()) {
                 s.lastError = "Укажите хост и пользователя"
                 throw IllegalArgumentException(s.lastError)
             }
+
+            val resolvedHost = resolveBestHost(targetPrimary, targetHost2, targetPort)
+
+            disconnect(sessionId)
+
+            s.primaryHost = targetPrimary
+            s.host2 = targetHost2
+            s.host = resolvedHost
+            s.port = targetPort
+            s.username = targetUser
 
             s.connecting = true
             s.lastError = null
@@ -222,6 +306,7 @@ class SshManager(private val store: DataStore) {
     fun installPublicKey(
         sessionId: String = "default",
         host: String?,
+        host2: String? = null,
         port: Int?,
         username: String?,
         password: String?
@@ -232,7 +317,7 @@ class SshManager(private val store: DataStore) {
             if (password.isNullOrEmpty()) {
                 throw IllegalArgumentException("Для установки ключа введите пароль SSH")
             }
-            connect(sessionId, host, port, username, password, null, useKey = false)
+            connect(sessionId, host, host2, port, username, password, null, useKey = false)
         }
         val safePub = pubKey.replace("'", "'\\''")
         val cmd = listOf(

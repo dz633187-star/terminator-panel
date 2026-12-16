@@ -136,7 +136,7 @@
             <div class="meta-row"><span>ОС</span><span class="mono" id="railOs">—</span></div>
             <div class="meta-row"><span>Ядро</span><span class="mono" id="railKernel">—</span></div>
             <div class="meta-row"><span>Load</span><span class="mono" id="railLoad">—</span></div>
-            <div class="meta-row"><span>Версия</span><span class="mono" id="railVersion">v1.5.1</span></div>
+            <div class="meta-row"><span>Версия</span><span class="mono" id="railVersion">v1.6.0</span></div>
           </div>
         </div>
       </aside>
@@ -501,6 +501,53 @@
               <p class="subtitle" id="wolModeHint">При подключении по SSH панель автоматически определяет физический MAC-адрес сервера и сохраняет его в карточку сервера.</p>
             </div>
 
+            <div class="panel settings-card" id="wolWemosCard">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                <h2>Устройство WoL (Wemos D1 Mini)</h2>
+                <span class="badge" id="wolDevBadge">Не проверено</span>
+              </div>
+              <p class="subtitle">ESP8266 в Wi-Fi + WireGuard для пробуждения ПК из любой сети. Программа автоматически выбирает доступный IP.</p>
+              <form id="wolDeviceForm" class="wol-form">
+                <label class="toggle-row">
+                  <span>Использовать Wemos D1 Mini для WoL</span>
+                  <input type="checkbox" id="wolDevEnabled" />
+                </label>
+                <div class="form-row-2">
+                  <label class="field">
+                    <span>IP 1 (локальный Wi-Fi)</span>
+                    <input type="text" class="input mono" id="wolDevIp1" placeholder="192.168.1.11" />
+                  </label>
+                  <label class="field">
+                    <span>IP 2 (WireGuard / резерв)</span>
+                    <input type="text" class="input mono" id="wolDevIp2" placeholder="10.0.0.6" />
+                  </label>
+                </div>
+                <div class="form-row-2">
+                  <label class="field">
+                    <span>Режим отправки</span>
+                    <select class="input" id="wolDevMode">
+                      <option value="auto">Авто (Wemos → локально)</option>
+                      <option value="wemos">Только через Wemos</option>
+                      <option value="local">Только локальная сеть</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>HTTP-порт</span>
+                    <input type="number" class="input mono" id="wolDevPort" value="80" min="1" max="65535" />
+                  </label>
+                </div>
+                <label class="field">
+                  <span>Токен доступа (необязательно)</span>
+                  <input type="text" class="input mono" id="wolDevToken" placeholder="Пусто, если не задан в прошивке" />
+                </label>
+                <div class="wol-dev-status mono" id="wolDevStatus">Нажмите «Проверить», чтобы определить рабочий IP и статус WireGuard</div>
+                <div class="wol-form-actions">
+                  <button type="button" class="btn btn-secondary" id="btnWolDevProbe">Проверить Wemos</button>
+                  <button type="submit" class="btn btn-primary" id="btnWolDevSave">Сохранить Wemos</button>
+                </div>
+              </form>
+            </div>
+
             <div class="panel settings-card">
               <h2>Ручной ввод и пробуждение</h2>
               <form id="wolManualForm" class="wol-form">
@@ -625,7 +672,7 @@
 
             <div class="panel settings-card">
               <h2>О программе и обновления</h2>
-              <div class="meta-row"><span>Текущая версия</span><span class="mono" id="setVersionLabel">v1.5.1</span></div>
+              <div class="meta-row"><span>Текущая версия</span><span class="mono" id="setVersionLabel">v1.6.0</span></div>
               <div class="meta-row"><span>Репозиторий</span><a class="site-url mono" href="https://github.com/dz633187-star/terminator-panel" target="_blank" rel="noopener">GitHub</a></div>
               <div class="key-hint mono" id="setUpdateStatus">Нажмите «Проверить обновления»</div>
               <div class="hidden" id="updateProgressWrap" style="display:flex;flex-direction:column;gap:6px">
@@ -829,7 +876,7 @@
         </label>
         <div class="form-row-2">
           <label class="field">
-            <span>Хост / IP</span>
+            <span>Хост / IP (основной)</span>
             <input type="text" class="input mono" id="inpHost" placeholder="192.168.1.100" required />
           </label>
           <label class="field">
@@ -837,6 +884,10 @@
             <input type="number" class="input mono" id="inpPort" value="22" required />
           </label>
         </div>
+        <label class="field">
+          <span>Второй хост / IP (WireGuard / резерв, необязательно)</span>
+          <input type="text" class="input mono" id="inpHost2" placeholder="10.0.0.x (автовыбор при подключении)" />
+        </label>
         <label class="field">
           <span>Пользователь</span>
           <input type="text" class="input mono" id="inpUser" placeholder="root или имя пользователя" required />

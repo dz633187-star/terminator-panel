@@ -1031,7 +1031,7 @@ app.get('/api/servers', (_req, res) => {
 });
 
 app.post('/api/servers', (req, res) => {
-  const { id, name, host, port, username, password, mac, setActive = true } = req.body || {};
+  const { id, name, host, host2, port, username, password, mac, setActive = true } = req.body || {};
   if (!host || !username) {
     return res.status(400).json({ ok: false, error: 'Укажите хост/IP и пользователя' });
   }
@@ -1051,14 +1051,18 @@ app.post('/api/servers', (req, res) => {
   const data = readJson(SERVERS_FILE, { activeId: null, items: [] });
   if (!Array.isArray(data.items)) data.items = [];
   const cleanHost = String(host).trim();
+  const cleanHost2 = host2 !== undefined ? String(host2).trim() : undefined;
   const cleanPort = Number(port) || 22;
   const cleanUser = String(username).trim();
   const cleanName = String(name || `${cleanUser}@${cleanHost}`).trim();
 
-  let item = id ? data.items.find((s) => s.id === id) : data.items.find((s) => s.host === cleanHost && s.port === cleanPort && s.username === cleanUser);
+  let item = id
+    ? data.items.find((s) => s.id === id)
+    : data.items.find((s) => s.host === cleanHost && (s.host2 || '') === (cleanHost2 || '') && s.port === cleanPort && s.username === cleanUser);
   if (item) {
     item.name = cleanName;
     item.host = cleanHost;
+    if (cleanHost2 !== undefined) item.host2 = cleanHost2;
     item.port = cleanPort;
     item.username = cleanUser;
     if (password !== undefined && password !== '') item.password = String(password);
@@ -1069,6 +1073,7 @@ app.post('/api/servers', (req, res) => {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       name: cleanName,
       host: cleanHost,
+      host2: cleanHost2 || '',
       port: cleanPort,
       username: cleanUser,
       password: password ? String(password) : '',
@@ -1099,14 +1104,15 @@ app.post('/api/servers/import', (req, res) => {
   }
   const data = readJson(SERVERS_FILE, { activeId: null, items: [] });
   if (!Array.isArray(data.items)) data.items = [];
-  const seen = new Set(data.items.map((s) => `${s.host}|${s.port}|${s.username}`));
+  const seen = new Set(data.items.map((s) => `${s.host}|${s.host2 || ''}|${s.port}|${s.username}`));
   let added = 0;
   for (const raw of incoming) {
     if (!raw?.host || !raw?.username) continue;
     const h = String(raw.host).trim();
+    const h2 = String(raw.host2 || '').trim();
     const p = Number(raw.port) || 22;
     const u = String(raw.username).trim();
-    const key = `${h}|${p}|${u}`;
+    const key = `${h}|${h2}|${p}|${u}`;
     if (seen.has(key)) continue;
     seen.add(key);
     const macNorm = raw.mac ? (normalizeMac(raw.mac) || '') : '';
@@ -1114,6 +1120,7 @@ app.post('/api/servers/import', (req, res) => {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       name: String(raw.name || `${u}@${h}`).trim(),
       host: h,
+      host2: h2,
       port: p,
       username: u,
       password: raw.password ? String(raw.password) : '',
@@ -1365,10 +1372,10 @@ app.post('/api/wol/detect', async (req, res) => {
       const cleanUser = String(username || session.config.username || '').trim();
       let item = serverId ? data.items.find((s) => s.id === serverId) : null;
       if (!item && targetHost && cleanUser) {
-        item = data.items.find((s) => s.host === targetHost && Number(s.port || 22) === cleanPort && s.username === cleanUser);
+        item = data.items.find((s) => (s.host === targetHost || s.host2 === targetHost) && Number(s.port || 22) === cleanPort && s.username === cleanUser);
       }
       if (!item && targetHost) {
-        const byHost = data.items.filter((s) => s.host === targetHost);
+        const byHost = data.items.filter((s) => s.host === targetHost || s.host2 === targetHost);
         if (byHost.length === 1) item = byHost[0];
       }
       if (item) {
@@ -1393,9 +1400,171 @@ app.post('/api/wol/detect', async (req, res) => {
   }
 });
 
+function normalizeWolDeviceSettings(raw = {}) {
+  const port = Number(raw.port);
+  return {
+    enabled: Boolean(raw.enabled),
+    mode: ['auto', 'wemos', 'local'].includes(String(raw.mode || '').toLowerCase())
+      ? String(raw.mode).toLowerCase()
+      : 'auto',
+    ip1: String(raw.ip1 || '').trim(),
+    ip2: String(raw.ip2 || '').trim(),
+    port: Number.isInteger(port) && port > 0 && port <= 65535 ? port : 80,
+    token: String(raw.token || '').trim(),
+    lastActiveIp: String(raw.lastActiveIp || '').trim(),
+  };
+}
+
+function formatWemosBaseUrl(ip, port = 80) {
+  const clean = String(ip || '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  if (!clean) return '';
+  if (clean.includes(':')) return `http://${clean}`;
+  return port === 80 ? `http://${clean}` : `http://${clean}:${port}`;
+}
+
+async function probeSingleWemosIp(ip, port = 80, token = '', timeoutMs = 2000) {
+  const baseUrl = formatWemosBaseUrl(ip, port);
+  if (!baseUrl) return { ok: false, ip: '', latencyMs: null, error: 'Не задан IP', data: null };
+  const started = Date.now();
+  try {
+    const headers = token ? { 'X-Wol-Token': token } : {};
+    const resp = await fetch(`${baseUrl}/status`, {
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const text = await resp.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch (_) {}
+    if (!resp.ok || !json || json.ok === false) {
+      return {
+        ok: false,
+        ip: String(ip).trim(),
+        latencyMs: Date.now() - started,
+        error: json?.error || `HTTP ${resp.status}`,
+        data: json,
+      };
+    }
+    return {
+      ok: true,
+      ip: String(ip).trim(),
+      latencyMs: Date.now() - started,
+      error: '',
+      data: json,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      ip: String(ip).trim(),
+      latencyMs: Date.now() - started,
+      error: err.name === 'TimeoutError' ? 'Таймаут' : (err.message || 'Нет ответа'),
+      data: null,
+    };
+  }
+}
+
+async function probeWemosDevice(cfgInput = null, timeoutMs = 2000) {
+  const settings = readJson(SETTINGS_FILE, {});
+  const cfg = normalizeWolDeviceSettings(cfgInput || settings.wolDevice || {});
+  const candidates = [];
+  if (cfg.ip1) candidates.push({ slot: 'ip1', ip: cfg.ip1 });
+  if (cfg.ip2 && cfg.ip2 !== cfg.ip1) candidates.push({ slot: 'ip2', ip: cfg.ip2 });
+
+  if (candidates.length === 0) {
+    return { cfg, reachable: false, activeIp: null, activeSlot: null, status: null, probes: { ip1: null, ip2: null } };
+  }
+
+  const results = await Promise.all(
+    candidates.map(async (c) => ({ slot: c.slot, ...(await probeSingleWemosIp(c.ip, cfg.port, cfg.token, timeoutMs)) }))
+  );
+  const probes = { ip1: null, ip2: null };
+  for (const r of results) probes[r.slot] = r;
+
+  // Prefer IP 1 (LAN) if reachable; otherwise use IP 2 (WireGuard)
+  const winner = (probes.ip1?.ok ? probes.ip1 : null) || (probes.ip2?.ok ? probes.ip2 : null);
+  return {
+    cfg,
+    reachable: Boolean(winner),
+    activeIp: winner ? winner.ip : null,
+    activeSlot: winner ? winner.slot : null,
+    latencyMs: winner ? winner.latencyMs : null,
+    status: winner ? winner.data : null,
+    probes,
+  };
+}
+
+async function sendWolViaWemos(mac, broadcastOverride = '', portOverride = 0, cfgInput = null) {
+  const probe = await probeWemosDevice(cfgInput, 2000);
+  if (!probe.reachable || !probe.activeIp) {
+    const reasons = [probe.probes.ip1, probe.probes.ip2]
+      .filter(Boolean)
+      .map((p) => `${p.ip}: ${p.error}`)
+      .join('; ');
+    throw new Error(reasons ? `Wemos недоступен (${reasons})` : 'Укажите IP1 или IP2 для Wemos D1 Mini');
+  }
+  const baseUrl = formatWemosBaseUrl(probe.activeIp, probe.cfg.port);
+  const qs = new URLSearchParams({ mac });
+  if (broadcastOverride) qs.set('broadcast', broadcastOverride);
+  const extraPort = Number(portOverride);
+  if (Number.isInteger(extraPort) && extraPort > 0 && extraPort <= 65535) qs.set('port', String(extraPort));
+  const headers = probe.cfg.token ? { 'X-Wol-Token': probe.cfg.token } : {};
+  const resp = await fetch(`${baseUrl}/wake?${qs.toString()}`, {
+    headers,
+    signal: AbortSignal.timeout(4000),
+  });
+  const json = await resp.json().catch(() => ({}));
+  if (!resp.ok || !json.ok) {
+    throw new Error(json.error || `Wemos /wake HTTP ${resp.status}`);
+  }
+  return {
+    mac,
+    via: 'wemos',
+    deviceIp: probe.activeIp,
+    activeSlot: probe.activeSlot,
+    latencyMs: probe.latencyMs,
+    lanIp: json.lanIp || probe.status?.lanIp || '',
+    broadcast: json.broadcast || '',
+    sentCount: Number(json.sent) || 3,
+    targets: [json.broadcast ? `${probe.activeIp} → ${json.broadcast}` : probe.activeIp],
+  };
+}
+
+app.post('/api/wol/device/probe', async (req, res) => {
+  try {
+    const settings = readJson(SETTINGS_FILE, {});
+    const savedCfg = normalizeWolDeviceSettings(settings.wolDevice || {});
+    const body = req.body || {};
+    const effectiveCfg = normalizeWolDeviceSettings({
+      ...savedCfg,
+      ...(body.ip1 !== undefined ? { ip1: body.ip1 } : {}),
+      ...(body.ip2 !== undefined ? { ip2: body.ip2 } : {}),
+      ...(body.port !== undefined ? { port: body.port } : {}),
+      ...(body.token !== undefined ? { token: body.token } : {}),
+      ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
+      ...(body.mode !== undefined ? { mode: body.mode } : {}),
+    });
+
+    const probe = await probeWemosDevice(effectiveCfg, 2200);
+    if (probe.activeIp && body.save !== false && settings.wolDevice) {
+      settings.wolDevice = { ...normalizeWolDeviceSettings(settings.wolDevice), lastActiveIp: probe.activeIp };
+      writeJson(SETTINGS_FILE, settings);
+    }
+    res.json({
+      ok: true,
+      reachable: probe.reachable,
+      activeIp: probe.activeIp,
+      activeSlot: probe.activeSlot,
+      latencyMs: probe.latencyMs,
+      status: probe.status,
+      probes: probe.probes,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message || 'Probe failed' });
+  }
+});
+
 app.post('/api/wol/wake', async (req, res) => {
   try {
-    const { mac, serverId, broadcast, port } = req.body || {};
+    const { mac, serverId, broadcast, port, method } = req.body || {};
     let rawMac = String(mac || '').trim();
     if (!rawMac && serverId) {
       const data = readJson(SERVERS_FILE, { items: [] });
@@ -1409,9 +1578,44 @@ app.post('/api/wol/wake', async (req, res) => {
     if (!cleanMac) {
       return res.status(400).json({ ok: false, error: 'Некорректный MAC-адрес (пример: AA:BB:CC:DD:EE:FF)' });
     }
-    const result = await sendWolMagicPacket(cleanMac, broadcast, port);
-    recordDiagLog('info', 'wol', `Sent WoL magic packet to ${result.mac} (${result.sentCount} packets)`);
-    res.json({ ok: true, ...result });
+
+    const settings = readJson(SETTINGS_FILE, {});
+    const wolCfg = normalizeWolDeviceSettings(settings.wolDevice || {});
+    const requestedMethod = String(method || '').toLowerCase();
+    const useMode = ['auto', 'wemos', 'local'].includes(requestedMethod)
+      ? requestedMethod
+      : (wolCfg.enabled ? wolCfg.mode : 'local');
+
+    let result = null;
+    let wemosError = '';
+
+    if (useMode === 'wemos' || (useMode === 'auto' && wolCfg.enabled && (wolCfg.ip1 || wolCfg.ip2))) {
+      try {
+        result = await sendWolViaWemos(cleanMac, broadcast, port, wolCfg);
+        if (result.deviceIp && settings.wolDevice && settings.wolDevice.lastActiveIp !== result.deviceIp) {
+          settings.wolDevice.lastActiveIp = result.deviceIp;
+          writeJson(SETTINGS_FILE, settings);
+        }
+        recordDiagLog('info', 'wol', `Sent WoL via Wemos (${result.deviceIp}) to ${result.mac}`);
+        return res.json({ ok: true, ...result });
+      } catch (err) {
+        wemosError = err.message || 'Wemos unreachable';
+        if (useMode === 'wemos') {
+          recordDiagLog('error', 'wol', `Wemos WoL failed: ${wemosError}`);
+          return res.status(400).json({ ok: false, error: wemosError });
+        }
+      }
+    }
+
+    result = await sendWolMagicPacket(cleanMac, broadcast, port);
+    recordDiagLog('info', 'wol', `Sent WoL magic packet to ${result.mac} (${result.sentCount} packets${wemosError ? `; fallback from Wemos: ${wemosError}` : ''})`);
+    res.json({
+      ok: true,
+      via: 'local',
+      wemosFallback: Boolean(wemosError),
+      wemosError: wemosError || undefined,
+      ...result,
+    });
   } catch (err) {
     recordDiagLog('error', 'wol', err.message || 'WoL failed');
     res.status(400).json({ ok: false, error: err.message || 'Не удалось отправить Wake-on-LAN пакет' });

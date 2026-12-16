@@ -19,6 +19,9 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.Vector
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -29,7 +32,7 @@ class PanelApiHandler(
     private val ssh: SshManager
 ) {
     companion object {
-        const val APP_VERSION = "1.1.1"
+        const val APP_VERSION = "1.2.0"
         const val GITHUB_REPO = "dz633187-star/terminator-panel"
     }
 
@@ -83,6 +86,7 @@ class PanelApiHandler(
                 m == "POST" && p == "/api/sftp/delete" -> handleSftpDelete(req)
                 m == "GET" && p == "/api/services" -> handleServicesList(req)
                 m == "POST" && p == "/api/wol/detect" -> handleWolDetect(req)
+                m == "POST" && p == "/api/wol/device/probe" -> handleWolDeviceProbe(req)
                 m == "POST" && p == "/api/wol/wake" -> handleWolWake(req)
                 m == "POST" && p.startsWith("/api/services/") -> {
                     val rest = p.removePrefix("/api/services/").split("/")
@@ -166,11 +170,12 @@ class PanelApiHandler(
         return try {
             val status = ssh.connect(
                 sessionId = sessionId,
-                host = body.optString("host", null),
+                host = if (body.has("host")) body.optString("host", "") else null,
+                host2 = if (body.has("host2")) body.optString("host2", "") else null,
                 port = if (body.has("port")) body.optInt("port", 22) else null,
-                username = body.optString("username", null),
-                password = body.optString("password", null),
-                passphrase = body.optString("passphrase", null),
+                username = if (body.has("username")) body.optString("username", "") else null,
+                password = if (body.has("password")) body.optString("password", "") else null,
+                passphrase = if (body.has("passphrase")) body.optString("passphrase", "") else null,
                 useKey = if (body.has("useKey")) body.optBoolean("useKey", true) else true,
                 forceReconnect = body.optBoolean("forceReconnect", false)
             )
@@ -196,10 +201,11 @@ class PanelApiHandler(
         return try {
             val status = ssh.installPublicKey(
                 sessionId = sessionId,
-                host = body.optString("host", null),
+                host = if (body.has("host")) body.optString("host", "") else null,
+                host2 = if (body.has("host2")) body.optString("host2", "") else null,
                 port = if (body.has("port")) body.optInt("port", 22) else null,
-                username = body.optString("username", null),
-                password = body.optString("password", null)
+                username = if (body.has("username")) body.optString("username", "") else null,
+                password = if (body.has("password")) body.optString("password", "") else null
             )
             store.recordLog("info", "ssh", "Public key installed on ${status.optString("host")}")
             okJson(status)
@@ -997,6 +1003,8 @@ class PanelApiHandler(
     private fun handleServersSave(req: HttpRequest): HttpResponse {
         val body = parseBody(req)
         val host = body.optString("host").trim()
+        val hasHost2 = body.has("host2")
+        val host2 = if (hasHost2) body.optString("host2", "").trim() else ""
         val username = body.optString("username").trim()
         if (host.isEmpty() || username.isEmpty()) return errJson(400, "Укажите хост/IP и пользователя")
         val port = body.optInt("port", 22).let { if (it > 0) it else 22 }
@@ -1019,7 +1027,7 @@ class PanelApiHandler(
                 found = s
                 break
             }
-            if (id.isEmpty() && s.optString("host") == host && s.optInt("port") == port && s.optString("username") == username) {
+            if (id.isEmpty() && s.optString("host") == host && s.optString("host2", "") == host2 && s.optInt("port") == port && s.optString("username") == username) {
                 found = s
                 break
             }
@@ -1031,6 +1039,7 @@ class PanelApiHandler(
                 .put("port", port)
                 .put("username", username)
                 .put("updatedAt", nowIso())
+            if (hasHost2) found.put("host2", host2)
             if (password.isNotEmpty()) found.put("password", password)
             if (cleanMac != null) found.put("mac", cleanMac)
             found
@@ -1039,6 +1048,7 @@ class PanelApiHandler(
                 .put("id", newId())
                 .put("name", name)
                 .put("host", host)
+                .put("host2", host2)
                 .put("port", port)
                 .put("username", username)
                 .put("password", password)
@@ -1089,22 +1099,24 @@ class PanelApiHandler(
         val seen = HashSet<String>()
         for (i in 0 until items.length()) {
             val s = items.optJSONObject(i) ?: continue
-            seen.add("${s.optString("host")}|${s.optInt("port", 22)}|${s.optString("username")}")
+            seen.add("${s.optString("host")}|${s.optString("host2", "")}|${s.optInt("port", 22)}|${s.optString("username")}")
         }
         var added = 0
         for (i in 0 until incoming.length()) {
             val raw = incoming.optJSONObject(i) ?: continue
             val h = raw.optString("host").trim()
+            val h2 = raw.optString("host2", "").trim()
             val u = raw.optString("username").trim()
             if (h.isEmpty() || u.isEmpty()) continue
             val p = raw.optInt("port", 22).let { if (it > 0) it else 22 }
-            if (!seen.add("$h|$p|$u")) continue
+            if (!seen.add("$h|$h2|$p|$u")) continue
             val macNorm = normalizeMac(raw.optString("mac", "")) ?: ""
             items.put(
                 JSONObject()
                     .put("id", newId())
                     .put("name", raw.optString("name").trim().ifEmpty { "$u@$h" })
                     .put("host", h)
+                    .put("host2", h2)
                     .put("port", p)
                     .put("username", u)
                     .put("password", raw.optString("password", ""))
@@ -1305,7 +1317,7 @@ class PanelApiHandler(
             if (found == null && targetHost.isNotEmpty() && cleanUser.isNotEmpty()) {
                 for (i in 0 until items.length()) {
                     val s = items.optJSONObject(i) ?: continue
-                    if (s.optString("host") == targetHost && s.optInt("port", 22) == cleanPort && s.optString("username") == cleanUser) {
+                    if ((s.optString("host") == targetHost || s.optString("host2") == targetHost) && s.optInt("port", 22) == cleanPort && s.optString("username") == cleanUser) {
                         found = s
                         break
                     }
@@ -1315,7 +1327,7 @@ class PanelApiHandler(
                 val matches = ArrayList<JSONObject>()
                 for (i in 0 until items.length()) {
                     val s = items.optJSONObject(i) ?: continue
-                    if (s.optString("host") == targetHost) matches.add(s)
+                    if (s.optString("host") == targetHost || s.optString("host2") == targetHost) matches.add(s)
                 }
                 if (matches.size == 1) found = matches[0]
             }
@@ -1338,6 +1350,193 @@ class PanelApiHandler(
         )
     }
 
+    private fun normalizeWolDeviceSettings(raw: JSONObject?): JSONObject {
+        val obj = raw ?: JSONObject()
+        val rawMode = obj.optString("mode", "auto").lowercase(Locale.US)
+        val mode = if (rawMode in listOf("auto", "wemos", "local")) rawMode else "auto"
+        val rawPort = obj.optInt("port", 80)
+        val port = if (rawPort in 1..65535) rawPort else 80
+        return JSONObject()
+            .put("enabled", obj.optBoolean("enabled", false))
+            .put("mode", mode)
+            .put("ip1", obj.optString("ip1", "").trim())
+            .put("ip2", obj.optString("ip2", "").trim())
+            .put("port", port)
+            .put("token", obj.optString("token", "").trim())
+            .put("lastActiveIp", obj.optString("lastActiveIp", "").trim())
+    }
+
+    private fun formatWemosBaseUrl(ip: String, port: Int): String {
+        val clean = ip.trim().replace(Regex("^https?://", RegexOption.IGNORE_CASE), "").trimEnd('/')
+        if (clean.isEmpty()) return ""
+        return if (clean.contains(":")) "http://$clean" else if (port == 80) "http://$clean" else "http://$clean:$port"
+    }
+
+    private fun probeSingleWemosIp(ip: String, port: Int, token: String, timeoutMs: Int = 2000): JSONObject {
+        val cleanIp = ip.trim()
+        val baseUrl = formatWemosBaseUrl(cleanIp, port)
+        if (baseUrl.isEmpty()) {
+            return JSONObject().put("ok", false).put("ip", "").put("latencyMs", JSONObject.NULL).put("error", "Не задан IP").put("data", JSONObject.NULL)
+        }
+        val started = System.currentTimeMillis()
+        return try {
+            val conn = (URL("$baseUrl/status").openConnection() as HttpURLConnection).apply {
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                requestMethod = "GET"
+                if (token.isNotEmpty()) setRequestProperty("X-Wol-Token", token)
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            conn.disconnect()
+            val parsed = try { JSONObject(text) } catch (_: Exception) { null }
+            val ok = code in 200..299 && parsed != null && parsed.optBoolean("ok", true)
+            val elapsed = (System.currentTimeMillis() - started).toInt()
+            JSONObject()
+                .put("ok", ok)
+                .put("ip", cleanIp)
+                .put("latencyMs", elapsed)
+                .put("error", if (ok) "" else (parsed?.optString("error")?.ifBlank { "HTTP $code" } ?: "HTTP $code"))
+                .put("data", parsed ?: JSONObject.NULL)
+        } catch (err: Exception) {
+            val elapsed = (System.currentTimeMillis() - started).toInt()
+            JSONObject()
+                .put("ok", false)
+                .put("ip", cleanIp)
+                .put("latencyMs", elapsed)
+                .put("error", err.message ?: "Нет ответа")
+                .put("data", JSONObject.NULL)
+        }
+    }
+
+    private fun probeWemosDevice(cfgInput: JSONObject?, timeoutMs: Int = 2000): JSONObject {
+        val settings = store.readSettings()
+        val cfg = normalizeWolDeviceSettings(cfgInput ?: settings.optJSONObject("wolDevice"))
+        val ip1 = cfg.optString("ip1")
+        val ip2 = cfg.optString("ip2")
+        val port = cfg.optInt("port", 80)
+        val token = cfg.optString("token")
+
+        val tasks = ArrayList<Pair<String, String>>()
+        if (ip1.isNotEmpty()) tasks.add("ip1" to ip1)
+        if (ip2.isNotEmpty() && ip2 != ip1) tasks.add("ip2" to ip2)
+
+        val probes = JSONObject().put("ip1", JSONObject.NULL).put("ip2", JSONObject.NULL)
+        if (tasks.isNotEmpty()) {
+            val latch = CountDownLatch(tasks.size)
+            for ((slot, ip) in tasks) {
+                thread(name = "wemos-probe-$slot") {
+                    try {
+                        val r = probeSingleWemosIp(ip, port, token, timeoutMs)
+                        synchronized(probes) { probes.put(slot, r) }
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+            }
+            try { latch.await((timeoutMs + 400).toLong(), TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
+        }
+
+        val p1 = probes.optJSONObject("ip1")
+        val p2 = probes.optJSONObject("ip2")
+        val winner = when {
+            p1 != null && p1.optBoolean("ok") -> "ip1" to p1
+            p2 != null && p2.optBoolean("ok") -> "ip2" to p2
+            else -> null
+        }
+
+        return JSONObject()
+            .put("cfg", cfg)
+            .put("reachable", winner != null)
+            .put("activeIp", winner?.second?.optString("ip") ?: JSONObject.NULL)
+            .put("activeSlot", winner?.first ?: JSONObject.NULL)
+            .put("latencyMs", winner?.second?.opt("latencyMs") ?: JSONObject.NULL)
+            .put("status", winner?.second?.opt("data") ?: JSONObject.NULL)
+            .put("probes", probes)
+    }
+
+    private fun sendWolViaWemos(mac: String, broadcastOverride: String, portOverride: Int, cfgInput: JSONObject): JSONObject {
+        val probe = probeWemosDevice(cfgInput, 2000)
+        val activeIp = if (probe.isNull("activeIp")) "" else probe.optString("activeIp")
+        if (!probe.optBoolean("reachable") || activeIp.isEmpty()) {
+            val probes = probe.optJSONObject("probes")
+            val reasons = listOf("ip1", "ip2")
+                .mapNotNull { probes?.optJSONObject(it) }
+                .joinToString("; ") { "${it.optString("ip")}: ${it.optString("error")}" }
+            throw RuntimeException(if (reasons.isNotEmpty()) "Wemos недоступен ($reasons)" else "Укажите IP1 или IP2 для Wemos D1 Mini")
+        }
+
+        val cfg = probe.getJSONObject("cfg")
+        val baseUrl = formatWemosBaseUrl(activeIp, cfg.optInt("port", 80))
+        val sb = StringBuilder("$baseUrl/wake?mac=").append(URLEncoder.encode(mac, "UTF-8"))
+        if (broadcastOverride.isNotEmpty()) sb.append("&broadcast=").append(URLEncoder.encode(broadcastOverride, "UTF-8"))
+        if (portOverride in 1..65535) sb.append("&port=").append(portOverride)
+        val token = cfg.optString("token")
+
+        val conn = (URL(sb.toString()).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 4000
+            readTimeout = 4000
+            requestMethod = "GET"
+            if (token.isNotEmpty()) setRequestProperty("X-Wol-Token", token)
+        }
+        val code = conn.responseCode
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+        conn.disconnect()
+        val json = try { JSONObject(text) } catch (_: Exception) { JSONObject() }
+        if (code !in 200..299 || !json.optBoolean("ok")) {
+            throw RuntimeException(json.optString("error").ifBlank { "Wemos /wake HTTP $code" })
+        }
+
+        val bcast = json.optString("broadcast", "")
+        val targetStr = if (bcast.isNotEmpty()) "$activeIp → $bcast" else activeIp
+        return JSONObject()
+            .put("mac", mac)
+            .put("via", "wemos")
+            .put("deviceIp", activeIp)
+            .put("activeSlot", probe.opt("activeSlot"))
+            .put("latencyMs", probe.opt("latencyMs"))
+            .put("lanIp", json.optString("lanIp", probe.optJSONObject("status")?.optString("lanIp", "") ?: ""))
+            .put("broadcast", bcast)
+            .put("sentCount", json.optInt("sent", 3))
+            .put("targets", JSONArray().put(targetStr))
+    }
+
+    private fun handleWolDeviceProbe(req: HttpRequest): HttpResponse {
+        val body = parseBody(req)
+        val settings = store.readSettings()
+        val merged = normalizeWolDeviceSettings(settings.optJSONObject("wolDevice"))
+        if (body.has("ip1")) merged.put("ip1", body.optString("ip1", "").trim())
+        if (body.has("ip2")) merged.put("ip2", body.optString("ip2", "").trim())
+        if (body.has("port")) {
+            val p = body.optInt("port", 80)
+            merged.put("port", if (p in 1..65535) p else 80)
+        }
+        if (body.has("token")) merged.put("token", body.optString("token", "").trim())
+        if (body.has("enabled")) merged.put("enabled", body.optBoolean("enabled", false))
+        if (body.has("mode")) merged.put("mode", body.optString("mode", "auto"))
+
+        val probe = probeWemosDevice(merged, 2200)
+        val activeIp = if (probe.isNull("activeIp")) "" else probe.optString("activeIp")
+        val saveFlag = !body.has("save") || body.optBoolean("save", true)
+        if (activeIp.isNotEmpty() && saveFlag && settings.has("wolDevice")) {
+            val updatedDev = normalizeWolDeviceSettings(settings.optJSONObject("wolDevice"))
+            updatedDev.put("lastActiveIp", activeIp)
+            settings.put("wolDevice", updatedDev)
+            store.writeSettings(settings)
+        }
+        return okJson(
+            JSONObject()
+                .put("reachable", probe.optBoolean("reachable"))
+                .put("activeIp", probe.opt("activeIp"))
+                .put("activeSlot", probe.opt("activeSlot"))
+                .put("latencyMs", probe.opt("latencyMs"))
+                .put("status", probe.opt("status"))
+                .put("probes", probe.opt("probes"))
+        )
+    }
+
     private fun handleWolWake(req: HttpRequest): HttpResponse {
         val body = parseBody(req)
         var rawMac = body.optString("mac").trim()
@@ -1357,13 +1556,50 @@ class PanelApiHandler(
 
         val broadcast = body.optString("broadcast", "").trim()
         val port = body.optInt("port", 0)
+        val settings = store.readSettings()
+        val wolCfg = normalizeWolDeviceSettings(settings.optJSONObject("wolDevice"))
+        val reqMethod = body.optString("method", "").lowercase(Locale.US)
+        val useMode = if (reqMethod in listOf("auto", "wemos", "local")) {
+            reqMethod
+        } else if (wolCfg.optBoolean("enabled")) {
+            wolCfg.optString("mode", "auto")
+        } else {
+            "local"
+        }
+
+        var wemosError = ""
+        val hasWemosIps = wolCfg.optString("ip1").isNotEmpty() || wolCfg.optString("ip2").isNotEmpty()
+        if (useMode == "wemos" || (useMode == "auto" && wolCfg.optBoolean("enabled") && hasWemosIps)) {
+            try {
+                val res = sendWolViaWemos(cleanMac, broadcast, port, wolCfg)
+                val usedIp = res.optString("deviceIp", "")
+                if (usedIp.isNotEmpty() && settings.has("wolDevice") && wolCfg.optString("lastActiveIp") != usedIp) {
+                    val updatedDev = normalizeWolDeviceSettings(settings.optJSONObject("wolDevice"))
+                    updatedDev.put("lastActiveIp", usedIp)
+                    settings.put("wolDevice", updatedDev)
+                    store.writeSettings(settings)
+                }
+                store.recordLog("info", "wol", "Sent WoL via Wemos ($usedIp) to $cleanMac")
+                return okJson(res)
+            } catch (err: Exception) {
+                wemosError = err.message ?: "Wemos unreachable"
+                if (useMode == "wemos") {
+                    store.recordLog("error", "wol", "Wemos WoL failed: $wemosError")
+                    return errJson(400, wemosError)
+                }
+            }
+        }
+
         val (sentCount, targets) = sendWolMagicPacket(cleanMac, broadcast, port)
-        store.recordLog("info", "wol", "Sent WoL magic packet to $cleanMac ($sentCount packets)")
+        store.recordLog("info", "wol", "Sent WoL magic packet to $cleanMac ($sentCount packets${if (wemosError.isNotEmpty()) "; fallback from Wemos: $wemosError" else ""})")
 
         val targetsArr = JSONArray()
         for (t in targets) targetsArr.put(t)
         return okJson(
             JSONObject()
+                .put("via", "local")
+                .put("wemosFallback", wemosError.isNotEmpty())
+                .put("wemosError", wemosError)
                 .put("mac", cleanMac)
                 .put("sentCount", sentCount)
                 .put("targets", targetsArr)

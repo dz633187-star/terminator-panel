@@ -1106,3 +1106,21 @@ select.input { text-overflow: ellipsis; }
   max-width: 100%;
   overflow-wrap: anywhere;
 }
+.wol-dev-status {
+  font-size: 11.5px;
+  line-height: 1.45;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+.wol-dev-status.ok {
+  border-color: rgba(16, 185, 129, 0.45);
+  color: #10b981;
+}
+.wol-dev-status.err {
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #ef4444;
+}

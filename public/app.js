@@ -2,6 +2,7 @@ const state = {
   connected: false,
   demoMode: false,
   host: '',
+  host2: '',
   port: 22,
   username: '',
   mac: '',
@@ -18,6 +19,16 @@ const state = {
   theme: 'dark',
   accentColor: '#F59E0B',
   wolAutoDetect: true,
+  wolDevice: {
+    enabled: false,
+    mode: 'auto',
+    ip1: '192.168.1.11',
+    ip2: '10.0.0.6',
+    port: 80,
+    token: '',
+    lastActiveIp: '',
+  },
+  wolDeviceProbe: null,
   windowTransparency: false,
   windowBackdrop: 'acrylic',
   windowOpacity: 85,
@@ -136,6 +147,8 @@ function createDeviceTab(raw = {}) {
     serverId: raw.serverId || null,
     title: raw.title || raw.name || (raw.host ? `${username}@${raw.host}` : 'Новая вкладка'),
     host: raw.host || '',
+    host2: raw.host2 || '',
+    activeHost: raw.activeHost || raw.host || '',
     port: Number(raw.port) || 22,
     username,
     password: raw.password || '',
@@ -317,6 +330,15 @@ async function loadAppSettings() {
     if (s.pollIntervalMs) state.pollIntervalMs = Number(s.pollIntervalMs) || 2000;
     if (typeof s.autoConnect === 'boolean') state.autoConnect = s.autoConnect;
     if (typeof s.wolAutoDetect === 'boolean') state.wolAutoDetect = s.wolAutoDetect;
+    if (s.wolDevice && typeof s.wolDevice === 'object') {
+      state.wolDevice = {
+        ...state.wolDevice,
+        ...s.wolDevice,
+        ip1: s.wolDevice.ip1 !== undefined ? String(s.wolDevice.ip1) : state.wolDevice.ip1,
+        ip2: s.wolDevice.ip2 !== undefined ? String(s.wolDevice.ip2) : state.wolDevice.ip2,
+        port: Number(s.wolDevice.port) || 80,
+      };
+    }
     if (s.aiBaseUrl !== undefined) state.aiBaseUrl = s.aiBaseUrl;
     if (s.aiApiKey !== undefined) state.aiApiKey = s.aiApiKey;
     if (s.aiModel !== undefined) state.aiModel = s.aiModel;
@@ -339,6 +361,7 @@ async function saveAppSettings() {
         pollIntervalMs: state.pollIntervalMs,
         autoConnect: state.autoConnect,
         wolAutoDetect: state.wolAutoDetect,
+        wolDevice: state.wolDevice,
         aiBaseUrl: state.aiBaseUrl,
         aiApiKey: state.aiApiKey,
         aiModel: state.aiModel,
@@ -353,7 +376,7 @@ function renderSavedServers() {
 
   const modalOpts = ['<option value="">+ Новый сервер</option>'];
   for (const s of state.servers) {
-    modalOpts.push(`<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)} (${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port})</option>`);
+    modalOpts.push(`<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)} (${escapeHtml(s.username)}@${escapeHtml(s.host)}${s.host2 ? ` / ${escapeHtml(s.host2)}` : ''}:${s.port})</option>`);
   }
   modalSel.innerHTML = modalOpts.join('');
   if (state.activeServerId && state.servers.some((s) => s.id === state.activeServerId)) {
@@ -382,7 +405,7 @@ function renderDeviceTabs() {
       const isConnecting = Boolean(t.connecting);
       const dotCls = isConn ? 'ok' : isConnecting ? 'connecting' : '';
       return `
-      <div class="device-tab ${isActive ? 'active' : ''}" data-dtab="${escapeHtml(t.id)}" title="${escapeHtml(t.host ? `${t.username}@${t.host}:${t.port}` : 'Новая вкладка')}">
+      <div class="device-tab ${isActive ? 'active' : ''}" data-dtab="${escapeHtml(t.id)}" title="${escapeHtml(t.host ? `${t.username}@${t.host}${t.host2 ? ` / ${t.host2}` : ''}:${t.port}` : 'Новая вкладка')}">
         <span class="device-tab-dot ${dotCls}"></span>
         <span class="device-tab-title">${escapeHtml(t.title)}</span>
         ${state.deviceTabs.length > 1 ? `<span class="device-tab-close" data-dclose="${escapeHtml(t.id)}">✕</span>` : ''}
@@ -418,6 +441,8 @@ function syncActiveDeviceTab(srv) {
   if (srv) {
     tab.serverId = srv.id || tab.serverId;
     tab.host = srv.host || '';
+    if (srv.host2 !== undefined) tab.host2 = srv.host2 || '';
+    tab.activeHost = srv.activeHost || srv.host || '';
     tab.port = Number(srv.port) || 22;
     tab.username = srv.username || '';
     tab.password = srv.password !== undefined ? srv.password : tab.password;
@@ -440,6 +465,7 @@ function connectDeviceTab(tab, { forceReconnect = false, silent = false } = {}) 
     method: 'POST',
     body: JSON.stringify({
       host: tab.host,
+      host2: tab.host2 || '',
       port: tab.port,
       username: tab.username,
       password: tab.password || '',
@@ -450,16 +476,21 @@ function connectDeviceTab(tab, { forceReconnect = false, silent = false } = {}) 
     .then(async (res) => {
       tab.connected = Boolean(res.connected);
       tab.connecting = false;
+      tab.activeHost = res.host || tab.host;
+      if (res.primaryHost) tab.host = res.primaryHost;
+      if (res.host2 !== undefined) tab.host2 = res.host2;
       if (state.activeDeviceTabId === tab.id) {
         state.connected = tab.connected;
         state.demoMode = false;
+        state.host = tab.activeHost || tab.host;
+        state.host2 = tab.host2 || '';
         updateConnectionUI();
         startLivePolling();
       }
       renderDeviceTabs();
       renderWolView();
       if (!silent && state.activeDeviceTabId === tab.id) {
-        toast(`Подключено к ${tab.username}@${tab.host}`);
+        toast(`Подключено к ${tab.username}@${tab.activeHost || tab.host}`);
       }
       refreshAll(tab.id);
       autoDetectAndSaveMac(true, tab.id);
@@ -495,7 +526,8 @@ async function switchDeviceTab(tabId) {
 
   state.activeDeviceTabId = tab.id;
   state.activeServerId = tab.serverId || null;
-  state.host = tab.host || '';
+  state.host = tab.activeHost || tab.host || '';
+  state.host2 = tab.host2 || '';
   state.port = tab.port || 22;
   state.username = tab.username || '';
   state.mac = tab.mac || '';
@@ -570,6 +602,7 @@ function fillServerForm(srv) {
   if (!srv) {
     $('#inpServerName').value = '';
     $('#inpHost').value = '';
+    $('#inpHost2').value = '';
     $('#inpPort').value = 22;
     $('#inpUser').value = '';
     $('#inpPass').value = '';
@@ -577,6 +610,7 @@ function fillServerForm(srv) {
   }
   $('#inpServerName').value = srv.name || srv.title || '';
   $('#inpHost').value = srv.host || '';
+  $('#inpHost2').value = srv.host2 || '';
   $('#inpPort').value = srv.port || 22;
   $('#inpUser').value = srv.username || '';
   $('#inpPass').value = srv.password || '';
@@ -594,6 +628,7 @@ async function loadSavedServers() {
             serverId: s.id,
             title: s.name || `${s.username}@${s.host}`,
             host: s.host,
+            host2: s.host2 || '',
             port: s.port,
             username: s.username,
             password: s.password || '',
@@ -611,6 +646,7 @@ async function loadSavedServers() {
     const active = state.servers.find((s) => s.id === state.activeServerId);
     if (active) {
       state.host = active.host;
+      state.host2 = active.host2 || '';
       state.port = active.port;
       state.username = active.username;
       state.mac = active.mac || '';
@@ -1556,11 +1592,14 @@ $('#connectForm').addEventListener('submit', async (e) => {
     renderDeviceTabs();
   }
   try {
+    const inputHost = $('#inpHost').value.trim();
+    const inputHost2 = $('#inpHost2').value.trim();
     const res = await api('/api/connect', {
       sessionId: targetTabId,
       method: 'POST',
       body: JSON.stringify({
-        host: $('#inpHost').value.trim(),
+        host: inputHost,
+        host2: inputHost2,
         port: Number($('#inpPort').value) || 22,
         username: $('#inpUser').value.trim(),
         password: $('#inpPass').value,
@@ -1570,21 +1609,26 @@ $('#connectForm').addEventListener('submit', async (e) => {
     if (tab) {
       tab.connecting = false;
       tab.connected = res.connected;
-      tab.host = res.host;
+      tab.host = res.primaryHost || inputHost;
+      tab.host2 = res.host2 !== undefined ? res.host2 : inputHost2;
+      tab.activeHost = res.host || tab.host;
       tab.port = res.port;
       tab.username = res.username;
       tab.password = $('#inpPass').value;
-      tab.title = $('#inpServerName').value.trim() || `${res.username}@${res.host}`;
+      tab.title = $('#inpServerName').value.trim() || `${res.username}@${tab.host}`;
     }
     if (state.activeDeviceTabId === targetTabId) {
       state.connected = res.connected;
       state.demoMode = false;
-      state.host = res.host;
+      state.host = res.host || inputHost;
+      state.host2 = res.host2 !== undefined ? res.host2 : inputHost2;
       state.port = res.port;
       state.username = res.username;
       syncActiveDeviceTab({
-        name: $('#inpServerName').value.trim() || `${res.username}@${res.host}`,
-        host: res.host,
+        name: $('#inpServerName').value.trim() || `${res.username}@${res.primaryHost || inputHost}`,
+        host: res.primaryHost || inputHost,
+        host2: state.host2,
+        activeHost: res.host || inputHost,
         port: res.port,
         username: res.username,
         password: $('#inpPass').value,
@@ -1628,11 +1672,14 @@ $('#btnInstallSshKey').addEventListener('click', async () => {
   const targetTabId = state.activeDeviceTabId;
   const tab = getDeviceTab(targetTabId);
   try {
+    const inputHost = $('#inpHost').value.trim();
+    const inputHost2 = $('#inpHost2').value.trim();
     const res = await api('/api/setup-ssh-key', {
       sessionId: targetTabId,
       method: 'POST',
       body: JSON.stringify({
-        host: $('#inpHost').value.trim(),
+        host: inputHost,
+        host2: inputHost2,
         port: Number($('#inpPort').value) || 22,
         username: $('#inpUser').value.trim(),
         password: $('#inpPass').value,
@@ -1640,13 +1687,16 @@ $('#btnInstallSshKey').addEventListener('click', async () => {
     });
     if (tab) {
       tab.connected = res.connected;
-      tab.host = res.host;
+      tab.host = res.primaryHost || inputHost;
+      tab.host2 = res.host2 !== undefined ? res.host2 : inputHost2;
+      tab.activeHost = res.host || tab.host;
       tab.port = res.port;
       tab.username = res.username;
     }
     if (state.activeDeviceTabId === targetTabId) {
       state.connected = res.connected;
-      state.host = res.host;
+      state.host = res.host || inputHost;
+      state.host2 = res.host2 !== undefined ? res.host2 : inputHost2;
       state.port = res.port;
       state.username = res.username;
       state.availableKeys = res.availableKeys || [];
@@ -2143,6 +2193,7 @@ $('#savedServersSelect').addEventListener('change', (e) => {
 
 $('#btnSaveServer').addEventListener('click', async () => {
   const host = $('#inpHost').value.trim();
+  const host2 = $('#inpHost2').value.trim();
   const port = Number($('#inpPort').value) || 22;
   const username = $('#inpUser').value.trim();
   const password = $('#inpPass').value;
@@ -2152,11 +2203,12 @@ $('#btnSaveServer').addEventListener('click', async () => {
   try {
     const res = await api('/api/servers', {
       method: 'POST',
-      body: JSON.stringify({ id, name, host, port, username, password, setActive: true }),
+      body: JSON.stringify({ id, name, host, host2, port, username, password, setActive: true }),
     });
     state.servers = res.items || [];
     state.activeServerId = res.activeId;
     state.host = host;
+    state.host2 = host2;
     state.port = port;
     state.username = username;
     state.mac = res.item?.mac || '';
@@ -2170,7 +2222,113 @@ $('#btnSaveServer').addEventListener('click', async () => {
 });
 
 // --- Wake-on-LAN Section & Auto MAC Detection ---
+function renderWolDeviceCard() {
+  const d = state.wolDevice || {};
+  const enabledEl = $('#wolDevEnabled');
+  if (enabledEl && document.activeElement !== enabledEl) enabledEl.checked = Boolean(d.enabled);
+  const ip1El = $('#wolDevIp1');
+  if (ip1El && document.activeElement !== ip1El) ip1El.value = d.ip1 || '';
+  const ip2El = $('#wolDevIp2');
+  if (ip2El && document.activeElement !== ip2El) ip2El.value = d.ip2 || '';
+  const modeEl = $('#wolDevMode');
+  if (modeEl && document.activeElement !== modeEl) modeEl.value = d.mode || 'auto';
+  const portEl = $('#wolDevPort');
+  if (portEl && document.activeElement !== portEl) portEl.value = d.port || 80;
+  const tokenEl = $('#wolDevToken');
+  if (tokenEl && document.activeElement !== tokenEl) tokenEl.value = d.token || '';
+
+  const badge = $('#wolDevBadge');
+  const statusEl = $('#wolDevStatus');
+  const p = state.wolDeviceProbe;
+  if (badge) {
+    badge.className = 'badge';
+    if (p?.reachable) {
+      badge.classList.add('badge-ok');
+      badge.textContent = `Онлайн (${p.activeIp})`;
+    } else if (p && !p.reachable) {
+      badge.classList.add('badge-err');
+      badge.textContent = 'Недоступен';
+    } else if (d.lastActiveIp) {
+      badge.textContent = `Последний: ${d.lastActiveIp}`;
+    } else {
+      badge.textContent = d.enabled ? 'Включён' : 'Выключен';
+    }
+  }
+  if (statusEl) {
+    statusEl.classList.remove('ok', 'err');
+    if (p) {
+      const parts = [];
+      for (const slot of ['ip1', 'ip2']) {
+        const pr = p.probes?.[slot];
+        if (!pr) continue;
+        parts.push(pr.ok ? `${slot.toUpperCase()} ${pr.ip}: OK (${pr.latencyMs}ms)` : `${slot.toUpperCase()} ${pr.ip}: ${pr.error}`);
+      }
+      if (p.reachable && p.status) {
+        statusEl.classList.add('ok');
+        const st = p.status;
+        parts.push(`Активный: ${p.activeIp} · Wi-Fi: ${st.lanIp || '—'} (${st.rssi ?? '?'} dBm) · WG: ${st.wgUp ? `UP (${st.wgIp})` : 'DOWN'}`);
+      } else {
+        statusEl.classList.add('err');
+      }
+      statusEl.textContent = parts.join(' | ') || 'Укажите IP1 или IP2 и нажмите «Проверить Wemos»';
+    } else {
+      statusEl.textContent = 'Нажмите «Проверить Wemos», чтобы определить активный IP и статус WireGuard';
+    }
+  }
+}
+
+function readWolDeviceForm() {
+  return {
+    enabled: Boolean($('#wolDevEnabled')?.checked),
+    mode: $('#wolDevMode')?.value || 'auto',
+    ip1: ($('#wolDevIp1')?.value || '').trim(),
+    ip2: ($('#wolDevIp2')?.value || '').trim(),
+    port: Number($('#wolDevPort')?.value) || 80,
+    token: ($('#wolDevToken')?.value || '').trim(),
+    lastActiveIp: state.wolDevice?.lastActiveIp || '',
+  };
+}
+
+async function probeWolDevice({ silent = false, useForm = true } = {}) {
+  const btn = $('#btnWolDevProbe');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Проверка...';
+  }
+  try {
+    const cfg = useForm ? readWolDeviceForm() : state.wolDevice;
+    const res = await api('/api/wol/device/probe', {
+      method: 'POST',
+      body: JSON.stringify({
+        ip1: cfg.ip1,
+        ip2: cfg.ip2,
+        port: cfg.port,
+        token: cfg.token,
+        enabled: cfg.enabled,
+        mode: cfg.mode,
+      }),
+    });
+    state.wolDeviceProbe = res;
+    if (res.activeIp) state.wolDevice.lastActiveIp = res.activeIp;
+    renderWolDeviceCard();
+    if (!silent) {
+      if (res.reachable) toast(`Wemos доступен: ${res.activeIp} (${res.latencyMs}ms)`);
+      else toast('Wemos D1 Mini не отвечает по указанным IP', 'err');
+    }
+    return res;
+  } catch (err) {
+    if (!silent) toast(err.message, 'err');
+    return null;
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Проверить Wemos';
+    }
+  }
+}
+
 function renderWolView() {
+  renderWolDeviceCard();
   const modeSwitch = $('#wolModeSwitch');
   if (!modeSwitch) return;
 
@@ -2230,7 +2388,7 @@ function renderWolView() {
                 <span>${escapeHtml(s.name)}</span>
                 <span class="badge ${isOnline ? 'badge-ok' : ''}">${isOnline ? 'Онлайн' : 'Офлайн'}</span>
               </div>
-              <div class="wol-server-sub mono">${escapeHtml(s.username)}@${escapeHtml(s.host)}:${s.port}</div>
+              <div class="wol-server-sub mono">${escapeHtml(s.username)}@${escapeHtml(s.host)}${s.host2 ? ` / ${escapeHtml(s.host2)}` : ''}:${s.port}</div>
               <div>
                 <span class="wol-mac-pill mono">${hasMac ? escapeHtml(s.mac) : 'MAC не задан'}</span>
               </div>
@@ -2323,11 +2481,32 @@ async function wakeServer({ mac, serverId, broadcast, port } = {}) {
         port: Number(port) || 0,
       }),
     });
-    toast(`WoL-пакет отправлен на ${res.mac} (${res.sentCount} шт.)`);
+    const viaTxt = res.via === 'wemos'
+      ? `через Wemos ${res.deviceIp}`
+      : (res.wemosFallback ? 'локально (резерв, Wemos недоступен)' : 'локально');
+    toast(`WoL-пакет отправлен ${viaTxt} на ${res.mac} (${res.sentCount} шт.)`);
   } catch (err) {
     toast(err.message, 'err');
   }
 }
+
+$('#btnWolDevProbe')?.addEventListener('click', () => probeWolDevice({ silent: false, useForm: true }));
+
+$('#wolDeviceForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  state.wolDevice = readWolDeviceForm();
+  await saveAppSettings();
+  toast('Настройки Wemos D1 Mini сохранены');
+  if (state.wolDevice.ip1 || state.wolDevice.ip2) {
+    probeWolDevice({ silent: true, useForm: false });
+  }
+});
+
+$('#wolDevEnabled')?.addEventListener('change', async () => {
+  state.wolDevice = readWolDeviceForm();
+  await saveAppSettings();
+  renderWolDeviceCard();
+});
 
 $('#wolModeSwitch')?.addEventListener('click', (e) => {
   const pill = e.target.closest('.pill[data-wol-mode]');
@@ -2380,6 +2559,7 @@ $('#btnWolSaveMac')?.addEventListener('click', async () => {
         id: srv.id,
         name: srv.name,
         host: srv.host,
+        host2: srv.host2 || '',
         port: srv.port,
         username: srv.username,
         mac,
