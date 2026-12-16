@@ -22,8 +22,8 @@ const state = {
   wolDevice: {
     enabled: false,
     mode: 'auto',
-    ip1: '192.168.1.11',
-    ip2: '10.0.0.6',
+    ip1: '',
+    ip2: '',
     port: 80,
     token: '',
     lastActiveIp: '',
