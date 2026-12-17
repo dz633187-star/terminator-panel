@@ -4,6 +4,10 @@
 #include <WiFiUdp.h>
 #include <time.h>
 #include <esp_wireguard.h>
+#include <lwip/ip_addr.h>
+#include <lwip/netif.h>
+#include <lwip/pbuf.h>
+#include <lwip/udp.h>
 
 #include "secrets.h"
 
@@ -236,6 +240,32 @@ static void handleWake() {
   int ports[3] = { reqPort, 9, 7 };
   int sentCount = 0;
 
+  // Force all WoL UDP packets out via physical Wi-Fi LAN netif (never via WireGuard default route)
+  struct netif* lanNetif = nullptr;
+  IPAddress lanIp = WiFi.localIP();
+  ip_addr_t lanIpAddr;
+  IP_ADDR4(&lanIpAddr, lanIp[0], lanIp[1], lanIp[2], lanIp[3]);
+  for (struct netif* n = netif_list; n != nullptr; n = n->next) {
+    if (n == wg_ctx.netif) continue;
+    if (ip4_addr_cmp(netif_ip4_addr(n), ip_2_ip4(&lanIpAddr))) {
+      lanNetif = n;
+      break;
+    }
+  }
+  if (!lanNetif && wg_ctx.netif_default && wg_ctx.netif_default != wg_ctx.netif) {
+    lanNetif = wg_ctx.netif_default;
+  }
+
+  struct udp_pcb* wolPcb = nullptr;
+  if (lanNetif) {
+    wolPcb = udp_new();
+    if (wolPcb) {
+      ip_set_option(wolPcb, SOF_BROADCAST);
+      udp_bind(wolPcb, &lanIpAddr, 0);
+      udp_bind_netif(wolPcb, lanNetif);
+    }
+  }
+
   for (int burst = 0; burst < 3; burst++) {
     for (int t = 0; t < targetCount; t++) {
       // Skip duplicates
@@ -245,6 +275,9 @@ static void handleWake() {
       }
       if (dupTarget) continue;
 
+      ip_addr_t dstAddr;
+      IP_ADDR4(&dstAddr, targets[t][0], targets[t][1], targets[t][2], targets[t][3]);
+
       for (int p = 0; p < 3; p++) {
         bool dupPort = false;
         for (int pp = 0; pp < p; pp++) {
@@ -252,7 +285,17 @@ static void handleWake() {
         }
         if (dupPort) continue;
 
-        if (udp.beginPacket(targets[t], static_cast<uint16_t>(ports[p]))) {
+        if (wolPcb && lanNetif) {
+          struct pbuf* pb = pbuf_alloc(PBUF_TRANSPORT, sizeof(packet), PBUF_RAM);
+          if (pb) {
+            memcpy(pb->payload, packet, sizeof(packet));
+            err_t err = udp_sendto_if(wolPcb, pb, &dstAddr, static_cast<u16_t>(ports[p]), lanNetif);
+            pbuf_free(pb);
+            if (err == ERR_OK) {
+              sentCount++;
+            }
+          }
+        } else if (udp.beginPacket(targets[t], static_cast<uint16_t>(ports[p]))) {
           udp.write(packet, sizeof(packet));
           if (udp.endPacket()) {
             sentCount++;
@@ -261,6 +304,11 @@ static void handleWake() {
       }
     }
     if (burst < 2) delay(15);
+  }
+
+  if (wolPcb) {
+    udp_remove(wolPcb);
+    wolPcb = nullptr;
   }
 
   String cleanMac = formatMac(macBytes);
