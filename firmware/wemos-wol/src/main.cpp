@@ -16,6 +16,18 @@ static bool wgInitialized = false;
 static bool wgConnected = false;
 static unsigned long wgLastRetryMs = 0;
 static unsigned long lastLogMs = 0;
+static netif_output_fn origWgOutput = nullptr;
+static volatile uint32_t wgTxPackets = 0;
+static char wgLastTxDst[20] = "";
+
+static err_t hookedWgOutput(struct netif *netif, struct pbuf *q, const ip4_addr_t *ipaddr) {
+  wgTxPackets++;
+  if (ipaddr) {
+    snprintf(wgLastTxDst, sizeof(wgLastTxDst), "%u.%u.%u.%u",
+             ip4_addr1(ipaddr), ip4_addr2(ipaddr), ip4_addr3(ipaddr), ip4_addr4(ipaddr));
+  }
+  return origWgOutput ? origWgOutput(netif, q, ipaddr) : ERR_IF;
+}
 
 static void blinkLed(int count, int onMs = 45, int offMs = 45) {
   for (int i = 0; i < count; i++) {
@@ -127,10 +139,55 @@ static void handleStatus() {
   json += "\"wgIp\":\"" + String(WG_LOCAL_IP) + "\",";
   json += "\"wgEndpoint\":\"" + String(WG_ENDPOINT_IP) + ":" + String(WG_ENDPOINT_PORT) + "\",";
   json += "\"lastHandshake\":" + String(static_cast<unsigned long>(handshake)) + ",";
+  json += "\"wgNetifUp\":" + String((wg_ctx.netif && netif_is_up(wg_ctx.netif)) ? "true" : "false") + ",";
+  json += "\"wgLinkUp\":" + String((wg_ctx.netif && netif_is_link_up(wg_ctx.netif)) ? "true" : "false") + ",";
+  json += "\"wgIsDefault\":" + String((wg_ctx.netif && netif_default == wg_ctx.netif) ? "true" : "false") + ",";
+  json += "\"wgTxPackets\":" + String(wgTxPackets) + ",";
+  json += "\"wgLastTxDst\":\"" + String(wgLastTxDst) + "\",";
   json += "\"uptimeSec\":" + String(millis() / 1000UL) + ",";
   json += "\"freeHeap\":" + String(ESP.getFreeHeap());
   json += "}";
   server.send(200, "application/json", json);
+}
+
+static void handleWgTest() {
+  sendCorsHeaders();
+  String targetHost = server.hasArg("host") ? server.arg("host") : "api.ipify.org";
+  int targetPort = server.hasArg("port") ? server.arg("port").toInt() : 80;
+  if (targetPort <= 0 || targetPort > 65535) targetPort = 80;
+
+  WiFiClient client;
+  client.setTimeout(4000);
+  unsigned long t0 = millis();
+  bool connected = client.connect(targetHost.c_str(), static_cast<uint16_t>(targetPort));
+  String respBody = "";
+  if (connected) {
+    client.print(String("GET / HTTP/1.0\r\nHost: ") + targetHost + "\r\nConnection: close\r\n\r\n");
+    unsigned long waitStart = millis();
+    while (client.connected() && !client.available() && millis() - waitStart < 3500) {
+      delay(10);
+    }
+    String raw = "";
+    while (client.available()) {
+      raw += static_cast<char>(client.read());
+    }
+    int hdrEnd = raw.indexOf("\r\n\r\n");
+    respBody = (hdrEnd >= 0) ? raw.substring(hdrEnd + 4) : raw;
+    respBody.trim();
+    if (respBody.length() > 120) respBody = respBody.substring(0, 120);
+    client.stop();
+  }
+  unsigned long ms = millis() - t0;
+
+  String json = "{";
+  json += "\"ok\":" + String(connected ? "true" : "false") + ",";
+  json += "\"host\":\"" + targetHost + "\",";
+  json += "\"port\":" + String(targetPort) + ",";
+  json += "\"latencyMs\":" + String(ms) + ",";
+  json += "\"wgTxPackets\":" + String(wgTxPackets) + ",";
+  json += "\"response\":\"" + respBody + "\"";
+  json += "}";
+  server.send(connected ? 200 : 502, "application/json", json);
 }
 
 static void handleWake() {
@@ -265,11 +322,15 @@ static void initAndConnectWireGuard() {
   if (!wgConnected) {
     esp_err_t connErr = esp_wireguard_connect(&wg_ctx);
     if (connErr == ESP_OK) {
-      esp_wireguard_add_allowed_ip(&wg_ctx, "0.0.0.0", "0.0.0.0");
+      esp_err_t allowErr = esp_wireguard_add_allowed_ip(&wg_ctx, "0.0.0.0", "0.0.0.0");
       esp_wireguard_set_default(&wg_ctx);
+      if (wg_ctx.netif && wg_ctx.netif->output != hookedWgOutput) {
+        origWgOutput = wg_ctx.netif->output;
+        wg_ctx.netif->output = hookedWgOutput;
+      }
       wgConnected = true;
-      Serial.printf("[WG] Connecting tunnel (%s -> %s:%u)...\n",
-                    WG_LOCAL_IP, WG_ENDPOINT_IP, WG_ENDPOINT_PORT);
+      Serial.printf("[WG] Connecting tunnel (%s -> %s:%u, allowAll=%d)...\n",
+                    WG_LOCAL_IP, WG_ENDPOINT_IP, WG_ENDPOINT_PORT, static_cast<int>(allowErr));
     } else {
       Serial.printf("[WG] connect failed/retry: %d\n", static_cast<int>(connErr));
     }
@@ -312,6 +373,7 @@ void setup() {
 
   server.on("/", HTTP_GET, handleStatus);
   server.on("/status", HTTP_GET, handleStatus);
+  server.on("/wgtest", HTTP_GET, handleWgTest);
   server.on("/wake", HTTP_GET, handleWake);
   server.on("/wake", HTTP_POST, handleWake);
   server.on("/", HTTP_OPTIONS, []() { sendCorsHeaders(); server.send(204); });
