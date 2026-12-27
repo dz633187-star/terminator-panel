@@ -32,7 +32,7 @@ class PanelApiHandler(
     private val ssh: SshManager
 ) {
     companion object {
-        const val APP_VERSION = "1.2.1"
+        const val APP_VERSION = "1.3.0"
         const val GITHUB_REPO = "dz633187-star/terminator-panel"
     }
 
@@ -49,6 +49,8 @@ class PanelApiHandler(
                 m == "POST" && p == "/api/connect" -> handleConnect(req)
                 m == "POST" && p == "/api/disconnect" -> handleDisconnect(req)
                 m == "POST" && p == "/api/setup-ssh-key" -> handleSetupKey(req)
+                m == "GET" && p == "/api/ssh/known-hosts" -> okJson(JSONObject().put("items", ssh.listKnownHosts()))
+                m == "DELETE" && p == "/api/ssh/known-hosts" -> handleKnownHostDelete(req)
                 m == "GET" && p == "/api/diagnostics" -> handleDiagnostics(req)
                 m == "GET" && p == "/api/telemetry" -> handleTelemetry(req)
                 m == "GET" && p == "/api/docker" -> handleDockerList(req)
@@ -67,7 +69,12 @@ class PanelApiHandler(
                 m == "GET" && p == "/api/sites" -> handleSites(req)
                 m == "POST" && p == "/api/sites/check" -> handleSitesCheck(req)
                 m == "GET" && p == "/api/passwords" -> handlePasswordsList()
+                m == "POST" && p == "/api/passwords/export" -> handlePasswordsExport()
                 m == "POST" && p == "/api/passwords/import" -> handlePasswordsImport(req)
+                m == "POST" && p.startsWith("/api/passwords/") && p.endsWith("/reveal") -> {
+                    val id = p.removePrefix("/api/passwords/").removeSuffix("/reveal")
+                    handlePasswordReveal(id)
+                }
                 m == "POST" && p == "/api/passwords" -> handlePasswordsCreate(req)
                 m == "PUT" && p.startsWith("/api/passwords/") -> handlePasswordsUpdate(req, p.removePrefix("/api/passwords/"))
                 m == "DELETE" && p.startsWith("/api/passwords/") -> handlePasswordsDelete(p.removePrefix("/api/passwords/"))
@@ -164,23 +171,80 @@ class PanelApiHandler(
         )
     }
 
+    private fun resolveStoredServerPassword(body: JSONObject): String {
+        val serverId = body.optString("serverId", "").trim()
+        val host = body.optString("host", "").trim()
+        val host2 = body.optString("host2", "").trim()
+        val port = body.optInt("port", 22).let { if (it > 0) it else 22 }
+        val username = body.optString("username", "").trim()
+        val items = store.readServers().optJSONArray("items") ?: JSONArray()
+        var found: JSONObject? = null
+        if (serverId.isNotEmpty()) {
+            for (i in 0 until items.length()) {
+                val s = items.optJSONObject(i) ?: continue
+                if (s.optString("id") == serverId) { found = s; break }
+            }
+        }
+        if (found == null && host.isNotEmpty() && username.isNotEmpty()) {
+            for (i in 0 until items.length()) {
+                val s = items.optJSONObject(i) ?: continue
+                if (s.optInt("port", 22) != port || s.optString("username") != username) continue
+                val h1 = s.optString("host", "")
+                val h2 = s.optString("host2", "")
+                if (h1 == host || (h2.isNotEmpty() && h2 == host) || (host2.isNotEmpty() && (h1 == host2 || h2 == host2))) {
+                    found = s
+                    break
+                }
+            }
+        }
+        if (found == null) return ""
+        val enc = found.optString("password", "")
+        if (enc.isEmpty()) return ""
+        return store.decryptSecret(enc, "server:${found.optString("id")}")
+    }
+
+    private fun handleKnownHostDelete(req: HttpRequest): HttpResponse {
+        val body = parseBody(req)
+        val host = body.optString("host", "").trim()
+        if (host.isEmpty()) return errJson(400, "Укажите хост")
+        val port = body.optInt("port", 22).let { if (it > 0) it else 22 }
+        val removed = ssh.removeKnownHost(host, port)
+        return okJson(JSONObject().put("removed", removed).put("items", ssh.listKnownHosts()))
+    }
+
     private fun handleConnect(req: HttpRequest): HttpResponse {
         val body = parseBody(req)
         val sessionId = getSessionId(req, body)
         return try {
+            val rawPass = body.optString("password", "")
+            val effectivePass = if (rawPass.isNotEmpty()) rawPass else resolveStoredServerPassword(body)
             val status = ssh.connect(
                 sessionId = sessionId,
                 host = if (body.has("host")) body.optString("host", "") else null,
                 host2 = if (body.has("host2")) body.optString("host2", "") else null,
                 port = if (body.has("port")) body.optInt("port", 22) else null,
                 username = if (body.has("username")) body.optString("username", "") else null,
-                password = if (body.has("password")) body.optString("password", "") else null,
+                password = effectivePass,
                 passphrase = if (body.has("passphrase")) body.optString("passphrase", "") else null,
                 useKey = if (body.has("useKey")) body.optBoolean("useKey", true) else true,
-                forceReconnect = body.optBoolean("forceReconnect", false)
+                forceReconnect = body.optBoolean("forceReconnect", false),
+                trustHostKey = body.optBoolean("trustHostKey", false),
+                replaceHostKey = body.optBoolean("replaceHostKey", false),
+                expectedFingerprint = body.optString("expectedFingerprint", "")
             )
             store.recordLog("info", "ssh", "Connected ${status.optString("username")}@${status.optString("host")}:${status.optInt("port")} (session=$sessionId)")
             okJson(status)
+        } catch (hk: HostKeyException) {
+            store.recordLog("warn", "ssh", "${hk.code} for ${hk.hostKey.optString("host")}:${hk.hostKey.optInt("port")}")
+            HttpResponse.json(
+                409,
+                ssh.getStatusJson(sessionId)
+                    .put("ok", false)
+                    .put("code", hk.code)
+                    .put("error", hk.message ?: "Host key verification required")
+                    .put("hostKey", hk.hostKey)
+                    .toString()
+            )
         } catch (err: Exception) {
             store.recordLog("error", "ssh", "Connect failed ($sessionId): ${err.message}")
             errJson(400, err.message ?: "Не удалось подключиться по SSH", ssh.getStatusJson(sessionId))
@@ -199,16 +263,31 @@ class PanelApiHandler(
         val body = parseBody(req)
         val sessionId = getSessionId(req, body)
         return try {
+            val rawPass = body.optString("password", "")
+            val effectivePass = if (rawPass.isNotEmpty()) rawPass else resolveStoredServerPassword(body)
             val status = ssh.installPublicKey(
                 sessionId = sessionId,
                 host = if (body.has("host")) body.optString("host", "") else null,
                 host2 = if (body.has("host2")) body.optString("host2", "") else null,
                 port = if (body.has("port")) body.optInt("port", 22) else null,
                 username = if (body.has("username")) body.optString("username", "") else null,
-                password = if (body.has("password")) body.optString("password", "") else null
+                password = effectivePass,
+                trustHostKey = body.optBoolean("trustHostKey", false),
+                replaceHostKey = body.optBoolean("replaceHostKey", false),
+                expectedFingerprint = body.optString("expectedFingerprint", "")
             )
             store.recordLog("info", "ssh", "Public key installed on ${status.optString("host")}")
             okJson(status)
+        } catch (hk: HostKeyException) {
+            HttpResponse.json(
+                409,
+                ssh.getStatusJson(sessionId)
+                    .put("ok", false)
+                    .put("code", hk.code)
+                    .put("error", hk.message ?: "Host key verification required")
+                    .put("hostKey", hk.hostKey)
+                    .toString()
+            )
         } catch (err: Exception) {
             store.recordLog("error", "ssh", "Key setup failed: ${err.message}")
             errJson(400, err.message ?: "Не удалось установить SSH-ключ")
@@ -896,7 +975,79 @@ class PanelApiHandler(
     }
 
     // --- Passwords Vault ---
-    private fun handlePasswordsList(): HttpResponse = okJson(JSONObject().put("items", store.readPasswords()))
+    private fun sanitizePassword(obj: JSONObject): JSONObject = JSONObject()
+        .put("id", obj.optString("id"))
+        .put("siteName", obj.optString("siteName"))
+        .put("siteUrl", obj.optString("siteUrl"))
+        .put("username", obj.optString("username"))
+        .put("note", obj.optString("note"))
+        .put("updatedAt", obj.optString("updatedAt"))
+        .put("hasPassword", obj.optString("password", "").isNotEmpty())
+
+    private fun sanitizePasswordList(arr: JSONArray): JSONArray {
+        val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            out.put(sanitizePassword(o))
+        }
+        return out
+    }
+
+    private fun sanitizeServer(obj: JSONObject): JSONObject = JSONObject()
+        .put("id", obj.optString("id"))
+        .put("name", obj.optString("name"))
+        .put("host", obj.optString("host"))
+        .put("host2", obj.optString("host2", ""))
+        .put("port", obj.optInt("port", 22))
+        .put("username", obj.optString("username"))
+        .put("mac", obj.optString("mac", ""))
+        .put("updatedAt", obj.optString("updatedAt"))
+        .put("hasPassword", obj.optString("password", "").isNotEmpty())
+
+    private fun sanitizeServerList(arr: JSONArray): JSONArray {
+        val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            out.put(sanitizeServer(o))
+        }
+        return out
+    }
+
+    private fun handlePasswordsList(): HttpResponse =
+        okJson(JSONObject().put("items", sanitizePasswordList(store.readPasswords())))
+
+    private fun handlePasswordsExport(): HttpResponse {
+        val items = store.readPasswords()
+        val out = JSONArray()
+        for (i in 0 until items.length()) {
+            val o = items.optJSONObject(i) ?: continue
+            val id = o.optString("id")
+            out.put(
+                JSONObject()
+                    .put("id", id)
+                    .put("siteName", o.optString("siteName"))
+                    .put("siteUrl", o.optString("siteUrl"))
+                    .put("username", o.optString("username"))
+                    .put("password", store.decryptSecret(o.optString("password", ""), "password:$id"))
+                    .put("note", o.optString("note"))
+                    .put("updatedAt", o.optString("updatedAt"))
+            )
+        }
+        store.recordLog("warn", "vault", "Explicit password export requested (${out.length()} entries)")
+        return okJson(JSONObject().put("items", out))
+    }
+
+    private fun handlePasswordReveal(id: String): HttpResponse {
+        val items = store.readPasswords()
+        for (i in 0 until items.length()) {
+            val o = items.optJSONObject(i) ?: continue
+            if (o.optString("id") == id) {
+                val plain = store.decryptSecret(o.optString("password", ""), "password:$id")
+                return okJson(JSONObject().put("id", id).put("password", plain))
+            }
+        }
+        return errJson(404, "Запись не найдена")
+    }
 
     private fun handlePasswordsCreate(req: HttpRequest): HttpResponse {
         val body = parseBody(req)
@@ -906,12 +1057,13 @@ class PanelApiHandler(
         if (siteName.isEmpty() || username.isEmpty() || password.isEmpty()) {
             return errJson(400, "Укажите сайт, логин и пароль")
         }
+        val id = newId()
         val entry = JSONObject()
-            .put("id", newId())
+            .put("id", id)
             .put("siteName", siteName)
             .put("siteUrl", body.optString("siteUrl").trim())
             .put("username", username)
-            .put("password", password)
+            .put("password", store.encryptSecret(password, "password:$id"))
             .put("note", body.optString("note").trim())
             .put("updatedAt", nowIso())
 
@@ -921,7 +1073,7 @@ class PanelApiHandler(
             for (i in 0 until old.length()) put(old.get(i))
         }
         store.writePasswords(updated)
-        return okJson(JSONObject().put("item", entry))
+        return okJson(JSONObject().put("item", sanitizePassword(entry)))
     }
 
     private fun handlePasswordsUpdate(req: HttpRequest, id: String): HttpResponse {
@@ -933,11 +1085,14 @@ class PanelApiHandler(
                 if (body.has("siteName")) obj.put("siteName", body.optString("siteName").trim())
                 if (body.has("siteUrl")) obj.put("siteUrl", body.optString("siteUrl").trim())
                 if (body.has("username")) obj.put("username", body.optString("username").trim())
-                if (body.has("password")) obj.put("password", body.optString("password"))
+                if (body.has("password")) {
+                    val pw = body.optString("password")
+                    if (pw.isNotEmpty()) obj.put("password", store.encryptSecret(pw, "password:$id"))
+                }
                 if (body.has("note")) obj.put("note", body.optString("note").trim())
                 obj.put("updatedAt", nowIso())
                 store.writePasswords(items)
-                return okJson(JSONObject().put("item", obj))
+                return okJson(JSONObject().put("item", sanitizePassword(obj)))
             }
         }
         return errJson(404, "Запись не найдена")
@@ -974,20 +1129,26 @@ class PanelApiHandler(
             if (sn.isEmpty() || un.isEmpty() || pw.isEmpty()) continue
             val key = "$sn|$un"
             if (!seen.add(key)) continue
+            val id = newId()
             existing.put(
                 JSONObject()
-                    .put("id", newId())
+                    .put("id", id)
                     .put("siteName", sn)
                     .put("siteUrl", raw.optString("siteUrl").trim())
                     .put("username", un)
-                    .put("password", pw)
+                    .put("password", store.encryptSecret(pw, "password:$id"))
                     .put("note", raw.optString("note").trim())
                     .put("updatedAt", raw.optString("updatedAt").ifBlank { nowIso() })
             )
             added++
         }
         store.writePasswords(existing)
-        return okJson(JSONObject().put("added", added).put("total", existing.length()).put("items", existing))
+        return okJson(
+            JSONObject()
+                .put("added", added)
+                .put("total", existing.length())
+                .put("items", sanitizePasswordList(existing))
+        )
     }
 
     // --- Saved Servers ---
@@ -996,7 +1157,7 @@ class PanelApiHandler(
         return okJson(
             JSONObject()
                 .put("activeId", if (data.isNull("activeId")) JSONObject.NULL else data.opt("activeId"))
-                .put("items", data.optJSONArray("items") ?: JSONArray())
+                .put("items", sanitizeServerList(data.optJSONArray("items") ?: JSONArray()))
         )
     }
 
@@ -1010,6 +1171,7 @@ class PanelApiHandler(
         val port = body.optInt("port", 22).let { if (it > 0) it else 22 }
         val name = body.optString("name").trim().ifEmpty { "$username@$host" }
         val password = body.optString("password", "")
+        val clearPassword = body.optBoolean("clearPassword", false)
         val hasMac = body.has("mac")
         val cleanMac: String? = if (hasMac) {
             val rawMac = body.optString("mac", "").trim()
@@ -1034,24 +1196,27 @@ class PanelApiHandler(
         }
 
         val item = if (found != null) {
+            val foundId = found.optString("id")
             found.put("name", name)
                 .put("host", host)
                 .put("port", port)
                 .put("username", username)
                 .put("updatedAt", nowIso())
             if (hasHost2) found.put("host2", host2)
-            if (password.isNotEmpty()) found.put("password", password)
+            if (clearPassword) found.put("password", "")
+            else if (password.isNotEmpty()) found.put("password", store.encryptSecret(password, "server:$foundId"))
             if (cleanMac != null) found.put("mac", cleanMac)
             found
         } else {
+            val createdId = newId()
             val created = JSONObject()
-                .put("id", newId())
+                .put("id", createdId)
                 .put("name", name)
                 .put("host", host)
                 .put("host2", host2)
                 .put("port", port)
                 .put("username", username)
-                .put("password", password)
+                .put("password", if (password.isNotEmpty()) store.encryptSecret(password, "server:$createdId") else "")
                 .put("mac", cleanMac ?: "")
                 .put("updatedAt", nowIso())
             val next = JSONArray().apply {
@@ -1066,9 +1231,9 @@ class PanelApiHandler(
         store.writeServers(data)
         return okJson(
             JSONObject()
-                .put("item", item)
+                .put("item", sanitizeServer(item))
                 .put("activeId", data.opt("activeId"))
-                .put("items", data.optJSONArray("items"))
+                .put("items", sanitizeServerList(data.optJSONArray("items") ?: JSONArray()))
         )
     }
 
@@ -1086,7 +1251,7 @@ class PanelApiHandler(
             data.put("activeId", firstId ?: JSONObject.NULL)
         }
         store.writeServers(data)
-        return okJson(JSONObject().put("activeId", data.opt("activeId")).put("items", next))
+        return okJson(JSONObject().put("activeId", data.opt("activeId")).put("items", sanitizeServerList(next)))
     }
 
     private fun handleServersImport(req: HttpRequest): HttpResponse {
@@ -1111,15 +1276,17 @@ class PanelApiHandler(
             val p = raw.optInt("port", 22).let { if (it > 0) it else 22 }
             if (!seen.add("$h|$h2|$p|$u")) continue
             val macNorm = normalizeMac(raw.optString("mac", "")) ?: ""
+            val createdId = newId()
+            val rawPass = raw.optString("password", "")
             items.put(
                 JSONObject()
-                    .put("id", newId())
+                    .put("id", createdId)
                     .put("name", raw.optString("name").trim().ifEmpty { "$u@$h" })
                     .put("host", h)
                     .put("host2", h2)
                     .put("port", p)
                     .put("username", u)
-                    .put("password", raw.optString("password", ""))
+                    .put("password", if (rawPass.isNotEmpty()) store.encryptSecret(rawPass, "server:$createdId") else "")
                     .put("mac", macNorm)
                     .put("updatedAt", raw.optString("updatedAt").ifBlank { nowIso() })
             )
@@ -1135,7 +1302,7 @@ class PanelApiHandler(
                 .put("added", added)
                 .put("total", items.length())
                 .put("activeId", data.opt("activeId"))
-                .put("items", items)
+                .put("items", sanitizeServerList(items))
         )
     }
 
@@ -1167,7 +1334,7 @@ class PanelApiHandler(
         }
         data.put("items", next)
         store.writeServers(data)
-        return okJson(JSONObject().put("activeId", data.opt("activeId")).put("items", next))
+        return okJson(JSONObject().put("activeId", data.opt("activeId")).put("items", sanitizeServerList(next)))
     }
 
     // --- Wake-on-LAN (WoL) ---
@@ -1345,8 +1512,8 @@ class PanelApiHandler(
                 .put("iface", iface)
                 .put("source", "ssh")
                 .put("saved", savedItem != null)
-                .put("item", savedItem ?: JSONObject.NULL)
-                .put("items", items)
+                .put("item", savedItem?.let { sanitizeServer(it) } ?: JSONObject.NULL)
+                .put("items", sanitizeServerList(items))
         )
     }
 

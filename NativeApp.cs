@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -27,6 +28,7 @@ namespace TerminatorApp
         private WebView2 webView;
         private Process nodeProc;
         private string appDir;
+        private string authToken;
         private string currentTheme = "dark";
         private string currentBackdrop = "none";
         private int currentOpacity = 100;
@@ -340,6 +342,10 @@ namespace TerminatorApp
                     try { Process.Start(args.Uri); } catch { }
                 };
 
+                await webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
+                    "window.__PANEL_TOKEN__ = '" + authToken + "';"
+                );
+
                 webView.Source = new Uri(serverUrl);
             }
             catch (Exception ex)
@@ -371,9 +377,17 @@ namespace TerminatorApp
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
+            byte[] tokenBytes = new byte[32];
+            using (var rng = new RNGCryptoServiceProvider())
+            {
+                rng.GetBytes(tokenBytes);
+            }
+            authToken = BitConverter.ToString(tokenBytes).Replace("-", "").ToLowerInvariant();
+
             psi.EnvironmentVariables["PORT"] = "0";
             psi.EnvironmentVariables["TERMINATOR_DATA_DIR"] = dataDir;
             psi.EnvironmentVariables["TERMINATOR_APP_DIR"] = appDir;
+            psi.EnvironmentVariables["TERMINATOR_AUTH_TOKEN"] = authToken;
 
             nodeProc = Process.Start(psi);
             string url = null;

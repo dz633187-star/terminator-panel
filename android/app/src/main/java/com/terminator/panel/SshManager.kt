@@ -1,8 +1,11 @@
 package com.terminator.panel
 
+import android.util.Base64
 import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.ChannelShell
+import com.jcraft.jsch.HostKey
+import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.KeyPair
 import com.jcraft.jsch.Session
@@ -16,6 +19,12 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -26,6 +35,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 class NotConnectedException : Exception("NOT_CONNECTED")
+class HostKeyException(val code: String, val hostKey: JSONObject, message: String) : Exception(message)
 
 data class ExecResult(
     val code: Int,
@@ -172,6 +182,61 @@ class SshManager(private val store: DataStore) {
         return chosen.get() ?: h1
     }
 
+    private fun nowIso(): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        return fmt.format(Date())
+    }
+
+    private fun parseHostKeyBytes(key: ByteArray): Triple<String, String, String> {
+        var keyType = "unknown"
+        if (key.size >= 4) {
+            val len = ByteBuffer.wrap(key, 0, 4).int
+            if (len in 1..64 && 4 + len <= key.size) {
+                val cand = String(key, 4, len, Charsets.US_ASCII)
+                if (Regex("^[a-zA-Z0-9._@-]+$").matches(cand)) {
+                    keyType = cand
+                }
+            }
+        }
+        val sha = MessageDigest.getInstance("SHA-256").digest(key)
+        val fp = "SHA256:" + Base64.encodeToString(sha, Base64.NO_WRAP).trimEnd('=')
+        val b64 = Base64.encodeToString(key, Base64.NO_WRAP)
+        return Triple(keyType, fp, b64)
+    }
+
+    fun listKnownHosts(): JSONArray {
+        val known = store.readKnownHosts()
+        val arr = JSONArray()
+        val keys = known.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = known.optJSONObject(k) ?: continue
+            arr.put(
+                JSONObject()
+                    .put("key", k)
+                    .put("host", v.optString("host", k.substringBefore(':')))
+                    .put("port", v.optInt("port", k.substringAfter(':', "22").toIntOrNull() ?: 22))
+                    .put("keyType", v.optString("keyType", "unknown"))
+                    .put("fingerprint", v.optString("fingerprint", ""))
+                    .put("trustedAt", v.optString("trustedAt", ""))
+            )
+        }
+        return arr
+    }
+
+    fun removeKnownHost(host: String, port: Int = 22): Boolean {
+        val key = "${host.trim()}:$port"
+        val known = store.readKnownHosts()
+        val existed = known.has(key)
+        if (existed) {
+            known.remove(key)
+            store.writeKnownHosts(known)
+        }
+        return existed
+    }
+
     fun connect(
         sessionId: String = "default",
         host: String?,
@@ -181,7 +246,10 @@ class SshManager(private val store: DataStore) {
         password: String?,
         passphrase: String?,
         useKey: Boolean = true,
-        forceReconnect: Boolean = false
+        forceReconnect: Boolean = false,
+        trustHostKey: Boolean = false,
+        replaceHostKey: Boolean = false,
+        expectedFingerprint: String = ""
     ): JSONObject {
         val s = getSession(sessionId)
         synchronized(s.connectLock) {
@@ -220,9 +288,90 @@ class SshManager(private val store: DataStore) {
 
             s.connecting = true
             s.lastError = null
+            var pendingHostKeyEx: HostKeyException? = null
 
             try {
                 val jsch = JSch()
+                jsch.hostKeyRepository = object : HostKeyRepository {
+                    override fun check(checkHost: String?, key: ByteArray?): Int {
+                        if (key == null) return HostKeyRepository.NOT_INCLUDED
+                        val (keyType, fingerprint, keyBase64) = parseHostKeyBytes(key)
+                        val hostPortKey = "${s.host}:${s.port}"
+                        val known = store.readKnownHosts()
+                        val existing = known.optJSONObject(hostPortKey)
+                        if (existing != null && existing.optString("fingerprint").isNotEmpty()) {
+                            if (existing.optString("fingerprint") == fingerprint && existing.optString("keyBase64") == keyBase64) {
+                                return HostKeyRepository.OK
+                            }
+                            if (trustHostKey && replaceHostKey && expectedFingerprint == fingerprint) {
+                                known.put(
+                                    hostPortKey,
+                                    JSONObject()
+                                        .put("host", s.host)
+                                        .put("port", s.port)
+                                        .put("keyType", keyType)
+                                        .put("fingerprint", fingerprint)
+                                        .put("keyBase64", keyBase64)
+                                        .put("trustedAt", nowIso())
+                                )
+                                store.writeKnownHosts(known)
+                                return HostKeyRepository.OK
+                            }
+                            val msg = "ВНИМАНИЕ: Отпечаток SSH-ключа сервера ИЗМЕНИЛСЯ! Подключение заблокировано до проверки."
+                            pendingHostKeyEx = HostKeyException(
+                                "HOST_KEY_MISMATCH",
+                                JSONObject()
+                                    .put("code", "HOST_KEY_MISMATCH")
+                                    .put("host", s.host)
+                                    .put("port", s.port)
+                                    .put("keyType", keyType)
+                                    .put("fingerprint", fingerprint)
+                                    .put("oldKeyType", existing.optString("keyType", "unknown"))
+                                    .put("oldFingerprint", existing.optString("fingerprint", ""))
+                                    .put("oldTrustedAt", existing.optString("trustedAt", ""))
+                                    .put("message", msg),
+                                msg
+                            )
+                            return HostKeyRepository.CHANGED
+                        }
+
+                        if (trustHostKey && expectedFingerprint == fingerprint) {
+                            known.put(
+                                hostPortKey,
+                                JSONObject()
+                                    .put("host", s.host)
+                                    .put("port", s.port)
+                                    .put("keyType", keyType)
+                                    .put("fingerprint", fingerprint)
+                                    .put("keyBase64", keyBase64)
+                                    .put("trustedAt", nowIso())
+                            )
+                            store.writeKnownHosts(known)
+                            return HostKeyRepository.OK
+                        }
+
+                        val msg = "Неизвестный SSH-ключ сервера. Подтвердите отпечаток перед первым подключением."
+                        pendingHostKeyEx = HostKeyException(
+                            "HOST_KEY_UNTRUSTED",
+                            JSONObject()
+                                .put("code", "HOST_KEY_UNTRUSTED")
+                                .put("host", s.host)
+                                .put("port", s.port)
+                                .put("keyType", keyType)
+                                .put("fingerprint", fingerprint)
+                                .put("message", msg),
+                            msg
+                        )
+                        return HostKeyRepository.NOT_INCLUDED
+                    }
+
+                    override fun add(hostkey: HostKey?, ui: UserInfo?) {}
+                    override fun remove(h: String?, type: String?) {}
+                    override fun remove(h: String?, type: String?, key: ByteArray?) {}
+                    override fun getKnownHostsRepositoryID(): String = "terminator-panel-known-hosts"
+                    override fun getHostKey(): Array<HostKey> = emptyArray()
+                    override fun getHostKey(h: String?, type: String?): Array<HostKey> = emptyArray()
+                }
                 val keys = getAvailableKeys()
                 if (useKey && keys.isNotEmpty()) {
                     val keyPath = keys[0].absolutePath
@@ -234,7 +383,7 @@ class SshManager(private val store: DataStore) {
                 }
 
                 val jschSession = jsch.getSession(s.username, s.host, s.port)
-                jschSession.setConfig("StrictHostKeyChecking", "no")
+                jschSession.setConfig("StrictHostKeyChecking", "yes")
                 if (useKey && keys.isNotEmpty()) {
                     jschSession.setConfig("PreferredAuthentications", "publickey,keyboard-interactive,password")
                 } else {
@@ -250,7 +399,7 @@ class SshManager(private val store: DataStore) {
                     override fun getPassword(): String? = password
                     override fun promptPassword(message: String?): Boolean = !password.isNullOrEmpty()
                     override fun promptPassphrase(message: String?): Boolean = !passphrase.isNullOrEmpty()
-                    override fun promptYesNo(message: String?): Boolean = true
+                    override fun promptYesNo(message: String?): Boolean = false
                     override fun showMessage(message: String?) {}
                     override fun promptKeyboardInteractive(
                         destination: String?,
@@ -277,6 +426,11 @@ class SshManager(private val store: DataStore) {
                 s.connected = false
                 s.connecting = false
                 s.session = null
+                val hk = pendingHostKeyEx
+                if (hk != null) {
+                    s.lastError = hk.message
+                    throw hk
+                }
                 s.lastError = err.message ?: "SSH connection error"
                 throw err
             }
@@ -309,7 +463,10 @@ class SshManager(private val store: DataStore) {
         host2: String? = null,
         port: Int?,
         username: String?,
-        password: String?
+        password: String?,
+        trustHostKey: Boolean = false,
+        replaceHostKey: Boolean = false,
+        expectedFingerprint: String = ""
     ): JSONObject {
         val s = getSession(sessionId)
         val (_, pubKey) = ensureLocalKeyPair()
@@ -317,7 +474,19 @@ class SshManager(private val store: DataStore) {
             if (password.isNullOrEmpty()) {
                 throw IllegalArgumentException("Для установки ключа введите пароль SSH")
             }
-            connect(sessionId, host, host2, port, username, password, null, useKey = false)
+            connect(
+                sessionId = sessionId,
+                host = host,
+                host2 = host2,
+                port = port,
+                username = username,
+                password = password,
+                passphrase = null,
+                useKey = false,
+                trustHostKey = trustHostKey,
+                replaceHostKey = replaceHostKey,
+                expectedFingerprint = expectedFingerprint
+            )
         }
         val safePub = pubKey.replace("'", "'\\''")
         val cmd = listOf(

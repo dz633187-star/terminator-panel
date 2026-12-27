@@ -136,7 +136,7 @@
             <div class="meta-row"><span>ОС</span><span class="mono" id="railOs">—</span></div>
             <div class="meta-row"><span>Ядро</span><span class="mono" id="railKernel">—</span></div>
             <div class="meta-row"><span>Load</span><span class="mono" id="railLoad">—</span></div>
-            <div class="meta-row"><span>Версия</span><span class="mono" id="railVersion">v1.6.1</span></div>
+            <div class="meta-row"><span>Версия</span><span class="mono" id="railVersion">v1.7.0</span></div>
           </div>
         </div>
       </aside>
@@ -672,7 +672,7 @@
 
             <div class="panel settings-card">
               <h2>О программе и обновления</h2>
-              <div class="meta-row"><span>Текущая версия</span><span class="mono" id="setVersionLabel">v1.6.1</span></div>
+              <div class="meta-row"><span>Текущая версия</span><span class="mono" id="setVersionLabel">v1.7.0</span></div>
               <div class="meta-row"><span>Репозиторий</span><a class="site-url mono" href="https://github.com/dz633187-star/terminator-panel" target="_blank" rel="noopener">GitHub</a></div>
               <div class="key-hint mono" id="setUpdateStatus">Нажмите «Проверить обновления»</div>
               <div class="hidden" id="updateProgressWrap" style="display:flex;flex-direction:column;gap:6px">
@@ -908,6 +908,33 @@
     </div>
   </div>
 
+  <!-- SSH Host Key Verification Modal -->
+  <div class="modal-backdrop hidden" id="hostKeyModal">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="hostKeyModalTitle">Проверка SSH-ключа сервера</h3>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseHostKeyModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="hostkey-banner" id="hostKeyWarningBanner">Подтвердите отпечаток ключа перед подключением.</div>
+        <div class="meta-row"><span>Сервер</span><span class="mono" id="hostKeyTarget">—</span></div>
+        <div class="meta-row"><span>Тип ключа</span><span class="mono" id="hostKeyType">—</span></div>
+        <div class="field">
+          <span>Отпечаток ключа (SHA-256)</span>
+          <div class="hostkey-fp mono" id="hostKeyFingerprint">—</div>
+        </div>
+        <div class="field hidden" id="hostKeyOldWrap">
+          <span>Предыдущий сохранённый отпечаток</span>
+          <div class="hostkey-fp hostkey-fp-old mono" id="hostKeyOldFingerprint">—</div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" id="btnHostKeyCancel">Отмена</button>
+          <button type="button" class="btn btn-primary" id="btnHostKeyTrust">Доверять и подключиться</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- App Update Modal -->
   <div class="modal-backdrop hidden" id="updateModal">
     <div class="modal">
@@ -942,6 +969,12 @@
   <script src="/vendor/xterm/lib/xterm.js"></script>
   <script src="/vendor/xterm-fit/lib/addon-fit.js"></script>
   <script src="/vendor/xterm-webgl/lib/addon-webgl.js"></script>
-  <script src="/app.js"></script>
+  <script src="/js/core.js"></script>
+  <script src="/js/connection.js"></script>
+  <script src="/js/overview.js"></script>
+  <script src="/js/terminal.js"></script>
+  <script src="/js/files-services.js"></script>
+  <script src="/js/passwords-wol.js"></script>
+  <script src="/js/settings-ai.js"></script>
 </body>
 </html>

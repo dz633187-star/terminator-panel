@@ -3,6 +3,10 @@ electron/
 .webview2/
 .app-profile/
 data/*.json
+data/*.bak
+data/*.tmp*
+data/*.corrupt*
+data/vault.key*
 dist/
 *.log
 android/local.properties

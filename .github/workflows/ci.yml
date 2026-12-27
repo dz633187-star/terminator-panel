@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-windows-build:
+    name: Tests & Windows Build
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run automated tests
+        env:
+          TERMINATOR_ALLOW_UNSIGNED_UPDATE: '0'
+        run: npm test
+
+      - name: Download WebView2 SDK
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "$env:TEMP\wv2" -Force | Out-Null
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.2903.40" -OutFile "$env:TEMP\wv2\wv2.zip"
+          Expand-Archive -Path "$env:TEMP\wv2\wv2.zip" -DestinationPath "$env:TEMP\wv2\pkg" -Force
+          New-Item -ItemType Directory -Path "dist\app" -Force | Out-Null
+          Copy-Item "$env:TEMP\wv2\pkg\lib\net462\Microsoft.Web.WebView2.Core.dll" "dist\app\" -Force
+          Copy-Item "$env:TEMP\wv2\pkg\lib\net462\Microsoft.Web.WebView2.WinForms.dll" "dist\app\" -Force
+          Copy-Item "$env:TEMP\wv2\pkg\runtimes\win-x64\native\WebView2Loader.dll" "dist\app\" -Force
+
+      - name: Compile NativeApp.cs and Installer.cs
+        shell: pwsh
+        run: |
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /target:winexe /out:"dist\app\Terminator Panel.exe" /win32icon:"public\favicon.ico" `
+            /reference:"dist\app\Microsoft.Web.WebView2.Core.dll","dist\app\Microsoft.Web.WebView2.WinForms.dll",System.Windows.Forms.dll,System.Drawing.dll `
+            "NativeApp.cs"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Copy-Item (Get-Command node).Source "dist\app\node.exe" -Force
+          foreach ($f in @("server.js", "sshManager.js", "vault.js", "package.json", "README.md", "LICENSE")) {
+            if (Test-Path $f) { Copy-Item $f "dist\app\$f" -Force }
+          }
+          if (Test-Path "dist\app\lib") { Remove-Item "dist\app\lib" -Recurse -Force }
+          if (Test-Path "dist\app\public") { Remove-Item "dist\app\public" -Recurse -Force }
+          Copy-Item "lib" "dist\app\lib" -Recurse -Force
+          Copy-Item "public" "dist\app\public" -Recurse -Force
+          if (Test-Path "dist\app\node_modules") { Remove-Item "dist\app\node_modules" -Recurse -Force }
+          Copy-Item "node_modules" "dist\app\node_modules" -Recurse -Force
+
+          Compress-Archive -Path "dist\app\*" -DestinationPath "dist\TerminatorPanel-App.zip" -CompressionLevel Optimal -Force
+          & $csc /nologo /target:winexe /out:"dist\TerminatorPanel-Setup.exe" /win32icon:"public\favicon.ico" `
+            /resource:"dist\TerminatorPanel-App.zip,TerminatorPanel.zip" `
+            /reference:System.Windows.Forms.dll,System.Drawing.dll,System.IO.Compression.dll,System.IO.Compression.FileSystem.dll,Microsoft.CSharp.dll `
+            "Installer.cs"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  android-build:
+    name: Android Debug APK Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-36 build-tools;35.0.0'
+
+      - name: Setup Gradle 8.14.3
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+
+      - name: Assemble Android Debug APK
+        run: gradle -p android assembleDebug --no-daemon

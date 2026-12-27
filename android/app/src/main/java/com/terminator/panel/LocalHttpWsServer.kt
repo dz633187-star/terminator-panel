@@ -192,6 +192,7 @@ class WsConnection(
 class LocalHttpWsServer(
     private val assets: AssetManager,
     private val apiHandler: PanelApiHandler,
+    private val authToken: String,
     private val wsHandler: (String, Map<String, String>, WsConnection) -> Unit
 ) {
     private var serverSocket: ServerSocket? = null
@@ -200,6 +201,36 @@ class LocalHttpWsServer(
 
     var port: Int = 0
         private set
+
+    private fun isAllowedHost(hostHeader: String?): Boolean {
+        val raw = hostHeader?.trim()?.lowercase(Locale.US) ?: return false
+        if (raw.isEmpty()) return false
+        return raw == "127.0.0.1:$port" || raw == "localhost:$port"
+    }
+
+    private fun isAllowedOrigin(originHeader: String?): Boolean {
+        val raw = originHeader?.trim()?.lowercase(Locale.US) ?: return true
+        if (raw.isEmpty()) return true
+        return raw == "http://127.0.0.1:$port" || raw == "http://localhost:$port"
+    }
+
+    private fun isValidToken(candidate: String?): Boolean {
+        if (candidate.isNullOrEmpty() || authToken.isEmpty()) return false
+        return MessageDigest.isEqual(
+            candidate.toByteArray(Charsets.UTF_8),
+            authToken.toByteArray(Charsets.UTF_8)
+        )
+    }
+
+    private fun extractBearerOrHeaderToken(headers: Map<String, String>): String {
+        val h = headers["x-panel-token"]
+        if (!h.isNullOrBlank()) return h.trim()
+        val auth = headers["authorization"]
+        if (!auth.isNullOrBlank() && auth.lowercase(Locale.US).startsWith("bearer ")) {
+            return auth.substring(7).trim()
+        }
+        return ""
+    }
 
     fun start(): Int {
         val ss = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
@@ -261,7 +292,26 @@ class LocalHttpWsServer(
             val queryStr = if (qIdx >= 0) rawTarget.substring(qIdx + 1) else ""
             val query = parseQuery(queryStr)
 
+            if (!isAllowedHost(headers["host"])) {
+                writeHttpResponse(output, HttpResponse.json(403, """{"ok":false,"code":"FORBIDDEN_HOST","error":"Forbidden Host"}"""))
+                socket.close()
+                return
+            }
+
             if (headers["upgrade"]?.equals("websocket", ignoreCase = true) == true) {
+                if (!isAllowedOrigin(headers["origin"])) {
+                    output.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    output.flush()
+                    socket.close()
+                    return
+                }
+                val wsToken = extractBearerOrHeaderToken(headers).ifEmpty { query["token"].orEmpty().trim() }
+                if (!isValidToken(wsToken)) {
+                    output.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    output.flush()
+                    socket.close()
+                    return
+                }
                 val wsKey = headers["sec-websocket-key"]
                 if (wsKey.isNullOrBlank()) {
                     socket.close()
@@ -295,7 +345,19 @@ class LocalHttpWsServer(
 
             val req = HttpRequest(method, path, query, headers, finalBody)
             val resp = if (path.startsWith("/api/")) {
-                apiHandler.handle(req)
+                val fetchSite = headers["sec-fetch-site"]?.trim()?.lowercase(Locale.US).orEmpty()
+                if (!isAllowedOrigin(headers["origin"]) || (fetchSite.isNotEmpty() && fetchSite != "same-origin" && fetchSite != "none")) {
+                    HttpResponse.json(403, """{"ok":false,"code":"FORBIDDEN_ORIGIN","error":"Запрос отклонён (недопустимый Origin)"}""")
+                } else {
+                    val allowQuery = path == "/api/sftp/download"
+                    val tok = extractBearerOrHeaderToken(headers).ifEmpty { if (allowQuery) query["token"].orEmpty().trim() else "" }
+                    if (!isValidToken(tok)) {
+                        HttpResponse.json(401, """{"ok":false,"code":"AUTH_REQUIRED","error":"Требуется токен локальной сессии"}""")
+                    } else {
+                        val apiResp = apiHandler.handle(req)
+                        apiResp.copy(extraHeaders = apiResp.extraHeaders + ("Cache-Control" to "no-store"))
+                    }
+                }
             } else {
                 serveStatic(path)
             }
@@ -341,6 +403,7 @@ class LocalHttpWsServer(
             401 -> "Unauthorized"
             403 -> "Forbidden"
             404 -> "Not Found"
+            409 -> "Conflict"
             500 -> "Internal Server Error"
             else -> "OK"
         }
@@ -348,6 +411,9 @@ class LocalHttpWsServer(
         sb.append("HTTP/1.1 ").append(resp.status).append(' ').append(statusText).append("\r\n")
         sb.append("Content-Type: ").append(resp.contentType).append("\r\n")
         sb.append("Content-Length: ").append(resp.body.size).append("\r\n")
+        sb.append("X-Content-Type-Options: nosniff\r\n")
+        sb.append("X-Frame-Options: DENY\r\n")
+        sb.append("Referrer-Policy: no-referrer\r\n")
         sb.append("Connection: close\r\n")
         for ((k, v) in resp.extraHeaders) {
             sb.append(k).append(": ").append(v).append("\r\n")

@@ -525,7 +525,7 @@
                 <input type="file" id="inpImportServers" accept=".json,application/json" class="hidden" />
               </div>
             </div>
-            <div class="meta-row"><span>Версия Android</span><span class="mono" id="setVersionLabel">v1.2.1</span></div>
+            <div class="meta-row"><span>Версия Android</span><span class="mono" id="setVersionLabel">v1.3.0</span></div>
           </div>
 
           <div class="panel settings-card settings-card-wide">
@@ -623,7 +623,7 @@
         <div class="meta-row"><span>ОС</span><span class="mono" id="railOs">—</span></div>
         <div class="meta-row"><span>Ядро</span><span class="mono" id="railKernel">—</span></div>
         <div class="meta-row"><span>Load</span><span class="mono" id="railLoad">—</span></div>
-        <div class="meta-row"><span>Версия</span><span class="mono" id="railVersion">v1.2.1</span></div>
+        <div class="meta-row"><span>Версия</span><span class="mono" id="railVersion">v1.3.0</span></div>
       </div>
     </div>
   </div>
@@ -713,6 +713,33 @@
           <button type="submit" class="btn btn-primary" id="btnDoConnect">Подключиться</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- SSH Host Key Verification Modal -->
+  <div class="modal-backdrop hidden" id="hostKeyModal">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="hostKeyModalTitle">Проверка SSH-ключа сервера</h3>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCloseHostKeyModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="hostkey-banner" id="hostKeyWarningBanner">Подтвердите отпечаток ключа перед подключением.</div>
+        <div class="meta-row"><span>Сервер</span><span class="mono" id="hostKeyTarget">—</span></div>
+        <div class="meta-row"><span>Тип ключа</span><span class="mono" id="hostKeyType">—</span></div>
+        <div class="field">
+          <span>Отпечаток ключа (SHA-256)</span>
+          <div class="hostkey-fp mono" id="hostKeyFingerprint">—</div>
+        </div>
+        <div class="field hidden" id="hostKeyOldWrap">
+          <span>Предыдущий сохранённый отпечаток</span>
+          <div class="hostkey-fp hostkey-fp-old mono" id="hostKeyOldFingerprint">—</div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" id="btnHostKeyCancel">Отмена</button>
+          <button type="button" class="btn btn-primary" id="btnHostKeyTrust">Доверять и подключиться</button>
+        </div>
+      </div>
     </div>
   </div>
 

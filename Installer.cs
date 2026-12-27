@@ -54,7 +54,7 @@ namespace TerminatorSetup
 
     internal static class InstallCore
     {
-        public const string AppVersion = "1.6.1";
+        public const string AppVersion = "1.7.0";
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
@@ -136,12 +136,18 @@ namespace TerminatorSetup
         public static void ExtractAppPayload(string dest, Action<int> onProgress)
         {
             Directory.CreateDirectory(dest);
+            string destFull = Path.GetFullPath(dest);
+            if (!destFull.EndsWith(Path.DirectorySeparatorChar.ToString()))
+            {
+                destFull += Path.DirectorySeparatorChar;
+            }
             string tempZip = Path.Combine(Path.GetTempPath(), "TerminatorPanel_" + Guid.NewGuid().ToString("N") + ".zip");
             try
             {
                 using (Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("TerminatorPanel.zip"))
                 using (FileStream fs = new FileStream(tempZip, FileMode.Create, FileAccess.Write))
                 {
+                    if (resStream == null) throw new InvalidDataException("В установщике отсутствует встроенный архив приложения.");
                     resStream.CopyTo(fs);
                 }
 
@@ -151,7 +157,11 @@ namespace TerminatorSetup
                     int doneEntries = 0;
                     foreach (ZipArchiveEntry entry in archive.Entries)
                     {
-                        string fullPath = Path.GetFullPath(Path.Combine(dest, entry.FullName));
+                        string fullPath = Path.GetFullPath(Path.Combine(destFull, entry.FullName));
+                        if (!fullPath.StartsWith(destFull, StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new InvalidDataException("Небезопасный путь в архиве обновления: " + entry.FullName);
+                        }
                         if (string.IsNullOrEmpty(entry.Name))
                         {
                             Directory.CreateDirectory(fullPath);
@@ -193,6 +203,92 @@ namespace TerminatorSetup
                 }
                 catch { }
             }
+        }
+
+        public static void VerifyInstallationFiles(string dir)
+        {
+            string[] required = new[]
+            {
+                "Terminator Panel.exe",
+                "node.exe",
+                "server.js",
+                "sshManager.js",
+                "vault.js",
+                "package.json",
+                Path.Combine("lib", "storage.js"),
+                Path.Combine("lib", "security.js"),
+                Path.Combine("public", "index.html"),
+                Path.Combine("public", "js", "core.js")
+            };
+            foreach (string rel in required)
+            {
+                string full = Path.Combine(dir, rel);
+                if (!File.Exists(full))
+                {
+                    throw new FileNotFoundException("Отсутствует обязательный файл: " + rel, full);
+                }
+                var info = new FileInfo(full);
+                if (info.Length <= 0)
+                {
+                    throw new InvalidDataException("Файл повреждён (пустой): " + rel);
+                }
+            }
+        }
+
+        public static void CopyDirectoryOverwrite(string srcDir, string dstDir)
+        {
+            Directory.CreateDirectory(dstDir);
+            foreach (string file in Directory.GetFiles(srcDir))
+            {
+                string name = Path.GetFileName(file);
+                string dstFile = Path.Combine(dstDir, name);
+                try
+                {
+                    File.Copy(file, dstFile, true);
+                }
+                catch (Exception ex)
+                {
+                    if (ex is IOException || ex is UnauthorizedAccessException)
+                    {
+                        Thread.Sleep(300);
+                        File.Copy(file, dstFile, true);
+                    }
+                    else
+                    {
+                        throw;
+                    }
+                }
+            }
+            foreach (string sub in Directory.GetDirectories(srcDir))
+            {
+                string name = Path.GetFileName(sub);
+                if (name.StartsWith(".update_", StringComparison.OrdinalIgnoreCase)) continue;
+                CopyDirectoryOverwrite(sub, Path.Combine(dstDir, name));
+            }
+        }
+
+        public static void BackupInstallation(string targetDir, string backupDir)
+        {
+            SafeDeleteDirectory(backupDir);
+            CopyDirectoryOverwrite(targetDir, backupDir);
+        }
+
+        public static void RestoreBackup(string backupDir, string targetDir)
+        {
+            StopRunningProcesses(targetDir);
+            CopyDirectoryOverwrite(backupDir, targetDir);
+        }
+
+        public static void SafeDeleteDirectory(string dir)
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                {
+                    Directory.Delete(dir, true);
+                }
+            }
+            catch { }
         }
 
         public static void CreateShortcut(string shortcutPath, string targetDir)
@@ -319,35 +415,88 @@ namespace TerminatorSetup
 
             Task.Run(delegate
             {
+                string stagingDir = Path.Combine(Path.GetTempPath(), "TerminatorPanel_Stage_" + Guid.NewGuid().ToString("N"));
+                string backupDir = Path.Combine(Path.GetTempPath(), "TerminatorPanel_Backup_" + Guid.NewGuid().ToString("N"));
+                bool backupCreated = false;
                 try
                 {
                     SetProgress("Закрытие Terminator Panel...", 10);
                     InstallCore.StopRunningProcesses(targetDir);
 
-                    SetProgress("Распаковка новой версии...", 20);
-                    InstallCore.ExtractAppPayload(targetDir, delegate(int pct)
+                    SetProgress("Распаковка во временную папку...", 15);
+                    InstallCore.ExtractAppPayload(stagingDir, delegate(int pct)
                     {
-                        int mapped = 20 + (pct * 70) / 90;
+                        int mapped = 15 + (pct * 40) / 90;
                         SetProgress("Распаковка новой версии... (" + mapped + "%)", mapped);
                     });
+
+                    SetProgress("Проверка целостности файлов...", 60);
+                    InstallCore.VerifyInstallationFiles(stagingDir);
+
+                    if (Directory.Exists(targetDir) && Directory.GetFileSystemEntries(targetDir).Length > 0)
+                    {
+                        SetProgress("Создание резервной копии...", 68);
+                        InstallCore.BackupInstallation(targetDir, backupDir);
+                        backupCreated = true;
+                    }
+
+                    SetProgress("Установка новой версии...", 80);
+                    Directory.CreateDirectory(targetDir);
+                    InstallCore.CopyDirectoryOverwrite(stagingDir, targetDir);
+
+                    SetProgress("Проверка установленных файлов...", 92);
+                    InstallCore.VerifyInstallationFiles(targetDir);
 
                     SetProgress("Обновление ярлыков и реестра...", 95);
                     InstallCore.WriteRegistryAndStartMenu(targetDir, InstallCore.AppVersion);
 
-                    SetProgress("Запуск Terminator Panel...", 100);
+                    SetProgress("Запуск Terminator Panel...", 98);
                     string exePath = Path.Combine(targetDir, "Terminator Panel.exe");
                     if (File.Exists(exePath))
                     {
-                        Process.Start(exePath);
+                        Process proc = Process.Start(exePath);
+                        if (proc != null)
+                        {
+                            Thread.Sleep(1200);
+                            if (proc.HasExited && proc.ExitCode != 0)
+                            {
+                                throw new Exception("Новая версия завершилась с ошибкой (код " + proc.ExitCode + ")");
+                            }
+                        }
                     }
 
+                    InstallCore.SafeDeleteDirectory(stagingDir);
+                    InstallCore.SafeDeleteDirectory(backupDir);
+                    SetProgress("Готово!", 100);
                     BeginInvoke(new Action(Close));
                 }
                 catch (Exception ex)
                 {
+                    string rollbackNote = "";
+                    if (backupCreated)
+                    {
+                        try
+                        {
+                            SetProgress("Ошибка! Выполняется откат к предыдущей версии...", 50);
+                            InstallCore.RestoreBackup(backupDir, targetDir);
+                            string prevExe = Path.Combine(targetDir, "Terminator Panel.exe");
+                            if (File.Exists(prevExe))
+                            {
+                                try { Process.Start(prevExe); } catch { }
+                            }
+                            rollbackNote = "\n\nВыполнен автоматический откат к предыдущей рабочей версии.";
+                        }
+                        catch (Exception rbEx)
+                        {
+                            rollbackNote = "\n\nНе удалось выполнить откат автоматически: " + rbEx.Message;
+                        }
+                    }
+                    InstallCore.SafeDeleteDirectory(stagingDir);
+                    InstallCore.SafeDeleteDirectory(backupDir);
+
                     BeginInvoke(new Action(delegate
                     {
-                        MessageBox.Show("Ошибка обновления: " + ex.Message, "Terminator Panel", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        MessageBox.Show("Ошибка обновления: " + ex.Message + rollbackNote, "Terminator Panel", MessageBoxButtons.OK, MessageBoxIcon.Error);
                         Close();
                     }));
                 }

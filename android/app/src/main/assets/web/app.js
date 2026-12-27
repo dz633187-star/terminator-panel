@@ -44,7 +44,7 @@ const state = {
   editingFilePath: null,
   logsWs: null,
   passwords: [],
-  revealedPasswords: new Set(),
+  revealedPasswords: new Map(),
   sitesSource: 'all',
   dockerState: 'all',
   dockerTab: 'containers',
@@ -148,7 +148,7 @@ function createDeviceTab(raw = {}) {
     activeHost: raw.activeHost || raw.host || '',
     port: Number(raw.port) || 22,
     username,
-    password: raw.password || '',
+    hasPassword: Boolean(raw.hasPassword),
     mac: raw.mac || '',
     connected: Boolean(raw.connected),
     connecting: Boolean(raw.connecting),
@@ -214,12 +214,85 @@ function markDisconnected(reason = '', targetSessionId = state.activeDeviceTabId
   renderWolView();
 }
 
+function getPanelToken() {
+  try {
+    if (window.AndroidBridge?.getAuthToken) {
+      const t = String(window.AndroidBridge.getAuthToken() || '').trim();
+      if (t) return t;
+    }
+  } catch (_) {}
+  if (typeof window.__PANEL_TOKEN__ === 'string' && window.__PANEL_TOKEN__.trim()) {
+    return window.__PANEL_TOKEN__.trim();
+  }
+  const hashMatch = String(location.hash || '').match(/(?:^#|&)token=([0-9a-f]{32,})/i);
+  if (hashMatch) {
+    try { sessionStorage.setItem('panel_token', hashMatch[1]); } catch (_) {}
+    try { history.replaceState(null, '', location.pathname + location.search); } catch (_) {}
+    return hashMatch[1];
+  }
+  try {
+    return sessionStorage.getItem('panel_token') || '';
+  } catch (_) {
+    return '';
+  }
+}
+
+function getPanelAuthHeaders() {
+  const token = getPanelToken();
+  return token ? { 'X-Panel-Token': token } : {};
+}
+
+function promptHostKeyTrust(hostKey) {
+  return new Promise((resolve) => {
+    const modal = $('#hostKeyModal');
+    if (!modal || !hostKey) {
+      return resolve({ trusted: false, replace: false });
+    }
+    const isMismatch = hostKey.code === 'HOST_KEY_MISMATCH';
+    const titleEl = $('#hostKeyModalTitle');
+    const bannerEl = $('#hostKeyWarningBanner');
+    const oldWrap = $('#hostKeyOldWrap');
+    const trustBtn = $('#btnHostKeyTrust');
+
+    if (titleEl) titleEl.textContent = isMismatch ? '⚠️ Ключ SSH-сервера ИЗМЕНИЛСЯ' : 'Подтверждение SSH-ключа сервера';
+    if (bannerEl) {
+      bannerEl.classList.toggle('danger', isMismatch);
+      bannerEl.textContent = hostKey.message || (isMismatch
+        ? 'ВНИМАНИЕ: Отпечаток ключа изменился! Это может быть переустановка сервера или атака MitM.'
+        : 'Вы впервые подключаетесь к этому серверу. Проверьте отпечаток ключа и подтвердите доверие.');
+    }
+    if ($('#hostKeyTarget')) $('#hostKeyTarget').textContent = `${hostKey.host || ''}:${hostKey.port || 22}`;
+    if ($('#hostKeyType')) $('#hostKeyType').textContent = hostKey.keyType || 'unknown';
+    if ($('#hostKeyFingerprint')) $('#hostKeyFingerprint').textContent = hostKey.fingerprint || '—';
+    if (oldWrap) oldWrap.classList.toggle('hidden', !isMismatch);
+    if ($('#hostKeyOldFingerprint')) $('#hostKeyOldFingerprint').textContent = hostKey.oldFingerprint || '—';
+    if (trustBtn) trustBtn.textContent = isMismatch ? 'Заменить ключ и подключиться' : 'Доверять и подключиться';
+
+    modal.classList.remove('hidden');
+
+    const cleanup = (trusted) => {
+      modal.classList.add('hidden');
+      $('#btnHostKeyTrust')?.removeEventListener('click', onTrust);
+      $('#btnHostKeyCancel')?.removeEventListener('click', onCancel);
+      $('#btnCloseHostKeyModal')?.removeEventListener('click', onCancel);
+      resolve({ trusted, replace: isMismatch });
+    };
+    const onTrust = () => cleanup(true);
+    const onCancel = () => cleanup(false);
+
+    $('#btnHostKeyTrust')?.addEventListener('click', onTrust);
+    $('#btnHostKeyCancel')?.addEventListener('click', onCancel);
+    $('#btnCloseHostKeyModal')?.addEventListener('click', onCancel);
+  });
+}
+
 async function api(url, opts = {}) {
   const { sessionId: explicitSessionId, ...fetchOpts } = opts;
   const reqSessionId = explicitSessionId || state.activeDeviceTabId || 'default';
   const headers = {
     'Content-Type': 'application/json',
     'X-Session-Id': reqSessionId,
+    ...getPanelAuthHeaders(),
     ...(fetchOpts.headers || {}),
   };
   const res = await fetch(url, {
@@ -228,11 +301,13 @@ async function api(url, opts = {}) {
   });
   const data = await res.json();
   if (!res.ok || data.ok === false) {
-    if (res.status === 401 || data.code === 'NOT_CONNECTED') {
+    if (data.code === 'NOT_CONNECTED') {
       markDisconnected('SSH-соединение разорвано', reqSessionId);
     }
     const err = new Error(data.error || `HTTP ${res.status}`);
     err.code = data.code;
+    err.status = res.status;
+    err.hostKey = data.hostKey;
     throw err;
   }
   return data;
@@ -484,7 +559,7 @@ function syncActiveDeviceTab(srv) {
     tab.activeHost = srv.activeHost || srv.host || '';
     tab.port = Number(srv.port) || 22;
     tab.username = srv.username || '';
-    tab.password = srv.password !== undefined ? srv.password : tab.password;
+    if (srv.hasPassword !== undefined) tab.hasPassword = Boolean(srv.hasPassword);
     if (srv.mac !== undefined) tab.mac = srv.mac || '';
     tab.title = srv.name || (tab.host ? `${tab.username}@${tab.host}` : 'Новая вкладка');
     tab.connected = state.connected;
@@ -492,9 +567,9 @@ function syncActiveDeviceTab(srv) {
   renderDeviceTabs();
 }
 
-function connectDeviceTab(tab, { forceReconnect = false, silent = false } = {}) {
+function connectDeviceTab(tab, { forceReconnect = false, silent = false, trustHostKey = false, replaceHostKey = false, expectedFingerprint = '' } = {}) {
   if (!tab || !tab.host || !tab.username) return Promise.resolve(null);
-  if (!forceReconnect && tab.connectInFlight) return tab.connectInFlight;
+  if (!forceReconnect && !trustHostKey && tab.connectInFlight) return tab.connectInFlight;
 
   tab.connecting = true;
   renderDeviceTabs();
@@ -503,13 +578,16 @@ function connectDeviceTab(tab, { forceReconnect = false, silent = false } = {}) 
     sessionId: tab.id,
     method: 'POST',
     body: JSON.stringify({
+      serverId: tab.serverId || undefined,
       host: tab.host,
       host2: tab.host2 || '',
       port: tab.port,
       username: tab.username,
-      password: tab.password || '',
       useKey: true,
       forceReconnect,
+      trustHostKey,
+      replaceHostKey,
+      expectedFingerprint,
     }),
   })
     .then(async (res) => {
@@ -535,9 +613,23 @@ function connectDeviceTab(tab, { forceReconnect = false, silent = false } = {}) 
       autoDetectAndSaveMac(true, tab.id);
       return res;
     })
-    .catch((err) => {
+    .catch(async (err) => {
       tab.connected = false;
       tab.connecting = false;
+      if ((err.code === 'HOST_KEY_UNTRUSTED' || err.code === 'HOST_KEY_MISMATCH') && err.hostKey && !trustHostKey) {
+        renderDeviceTabs();
+        const decision = await promptHostKeyTrust(err.hostKey);
+        if (decision.trusted) {
+          if (tab.connectInFlight === p) tab.connectInFlight = null;
+          return connectDeviceTab(tab, {
+            forceReconnect,
+            silent,
+            trustHostKey: true,
+            replaceHostKey: decision.replace,
+            expectedFingerprint: err.hostKey.fingerprint,
+          });
+        }
+      }
       if (state.activeDeviceTabId === tab.id) {
         state.connected = false;
         updateConnectionUI();
@@ -621,7 +713,7 @@ function closeDeviceTab(tabId) {
   toClose.forEach((t) => closeTerminalTab(t.id));
   fetch('/api/disconnect', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Session-Id': tabId },
+    headers: { 'Content-Type': 'application/json', 'X-Session-Id': tabId, ...getPanelAuthHeaders() },
   }).catch(() => {});
 
   state.deviceTabs.splice(idx, 1);
@@ -788,7 +880,8 @@ function fillServerForm(srv) {
   $('#inpHost2').value = srv.host2 || '';
   $('#inpPort').value = srv.port || 22;
   $('#inpUser').value = srv.username || '';
-  $('#inpPass').value = srv.password || '';
+  $('#inpPass').value = '';
+  $('#inpPass').placeholder = srv.hasPassword ? 'Пароль сохранён (оставьте пустым)' : '••••••••';
 }
 
 async function loadSavedServers() {
@@ -806,7 +899,7 @@ async function loadSavedServers() {
             host2: s.host2 || '',
             port: s.port,
             username: s.username,
-            password: s.password || '',
+            hasPassword: Boolean(s.hasPassword),
             mac: s.mac || '',
           })
         );
@@ -858,7 +951,7 @@ async function fetchStatus() {
     await fetchPasswords();
     if (!state.connected && state.autoConnect && state.host && state.username && activeTab) {
       const active = state.servers.find((s) => s.id === state.activeServerId);
-      if (state.availableKeys.length > 0 || active?.password) {
+      if (state.availableKeys.length > 0 || active?.hasPassword) {
         await connectDeviceTab(activeTab, { forceReconnect: false, silent: false });
       }
     } else if (state.connected && activeTab) {
@@ -1494,7 +1587,7 @@ $('#btnStreamLogs').addEventListener('click', () => {
   if (state.logsWs) return stopLogsStream();
   if (!state.connected || !state.currentLogsId) return toast('Нет подключения к серверу', 'err');
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const ws = new WebSocket(`${proto}://${location.host}/ws/logs?id=${encodeURIComponent(state.currentLogsId)}&sessionId=${encodeURIComponent(state.activeDeviceTabId || 'default')}`);
+  const ws = new WebSocket(`${proto}://${location.host}/ws/logs?id=${encodeURIComponent(state.currentLogsId)}&sessionId=${encodeURIComponent(state.activeDeviceTabId || 'default')}&token=${encodeURIComponent(getPanelToken())}`);
   state.logsWs = ws;
   const out = $('#logsContent');
   out.textContent = '';
@@ -1620,7 +1713,7 @@ function connectTerminalWs(tabObj, initialCmd = '') {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const cols = tabObj.term.cols || 60;
   const rows = tabObj.term.rows || 22;
-  const qs = new URLSearchParams({ cols, rows, cmd: initialCmd, sessionId: tabObj.deviceTabId || 'default' });
+  const qs = new URLSearchParams({ cols, rows, cmd: initialCmd, sessionId: tabObj.deviceTabId || 'default', token: getPanelToken() });
   const ws = new WebSocket(`${proto}://${location.host}/ws/ssh?${qs.toString()}`);
   ws.binaryType = 'arraybuffer';
   tabObj.ws = ws;
@@ -2244,18 +2337,40 @@ $('#connectForm').addEventListener('submit', async (e) => {
   try {
     const inputHost = $('#inpHost').value.trim();
     const inputHost2 = $('#inpHost2').value.trim();
-    const res = await api('/api/connect', {
+    const inputPort = Number($('#inpPort').value) || 22;
+    const inputUser = $('#inpUser').value.trim();
+    const inputPass = $('#inpPass').value;
+    const selectedServerId = $('#savedServersSelect').value || tab?.serverId || undefined;
+    const doConnect = (trustOpts = {}) => api('/api/connect', {
       sessionId: targetTabId,
       method: 'POST',
       body: JSON.stringify({
+        serverId: selectedServerId,
         host: inputHost,
         host2: inputHost2,
-        port: Number($('#inpPort').value) || 22,
-        username: $('#inpUser').value.trim(),
-        password: $('#inpPass').value,
+        port: inputPort,
+        username: inputUser,
+        password: inputPass,
         forceReconnect: true,
+        ...trustOpts,
       }),
     });
+    let res;
+    try {
+      res = await doConnect();
+    } catch (hkErr) {
+      if ((hkErr.code === 'HOST_KEY_UNTRUSTED' || hkErr.code === 'HOST_KEY_MISMATCH') && hkErr.hostKey) {
+        const decision = await promptHostKeyTrust(hkErr.hostKey);
+        if (!decision.trusted) throw hkErr;
+        res = await doConnect({
+          trustHostKey: true,
+          replaceHostKey: decision.replace,
+          expectedFingerprint: hkErr.hostKey.fingerprint,
+        });
+      } else {
+        throw hkErr;
+      }
+    }
     if (tab) {
       tab.connecting = false;
       tab.connected = res.connected;
@@ -2264,7 +2379,6 @@ $('#connectForm').addEventListener('submit', async (e) => {
       tab.activeHost = res.host || tab.host;
       tab.port = res.port;
       tab.username = res.username;
-      tab.password = $('#inpPass').value;
       tab.title = $('#inpServerName').value.trim() || `${res.username}@${tab.host}`;
     }
     if (state.activeDeviceTabId === targetTabId) {
@@ -2281,7 +2395,6 @@ $('#connectForm').addEventListener('submit', async (e) => {
         activeHost: res.host || inputHost,
         port: res.port,
         username: res.username,
-        password: $('#inpPass').value,
       });
       $('#connectModal').classList.add('hidden');
       updateConnectionUI();
@@ -2324,17 +2437,39 @@ $('#btnInstallSshKey').addEventListener('click', async () => {
   try {
     const inputHost = $('#inpHost').value.trim();
     const inputHost2 = $('#inpHost2').value.trim();
-    const res = await api('/api/setup-ssh-key', {
+    const inputPort = Number($('#inpPort').value) || 22;
+    const inputUser = $('#inpUser').value.trim();
+    const inputPass = $('#inpPass').value;
+    const selectedServerId = $('#savedServersSelect').value || tab?.serverId || undefined;
+    const doSetup = (trustOpts = {}) => api('/api/setup-ssh-key', {
       sessionId: targetTabId,
       method: 'POST',
       body: JSON.stringify({
+        serverId: selectedServerId,
         host: inputHost,
         host2: inputHost2,
-        port: Number($('#inpPort').value) || 22,
-        username: $('#inpUser').value.trim(),
-        password: $('#inpPass').value,
+        port: inputPort,
+        username: inputUser,
+        password: inputPass,
+        ...trustOpts,
       }),
     });
+    let res;
+    try {
+      res = await doSetup();
+    } catch (hkErr) {
+      if ((hkErr.code === 'HOST_KEY_UNTRUSTED' || hkErr.code === 'HOST_KEY_MISMATCH') && hkErr.hostKey) {
+        const decision = await promptHostKeyTrust(hkErr.hostKey);
+        if (!decision.trusted) throw hkErr;
+        res = await doSetup({
+          trustHostKey: true,
+          replaceHostKey: decision.replace,
+          expectedFingerprint: hkErr.hostKey.fingerprint,
+        });
+      } else {
+        throw hkErr;
+      }
+    }
     if (tab) {
       tab.connected = res.connected;
       tab.host = res.primaryHost || inputHost;
@@ -2444,7 +2579,7 @@ $('#sftpTableBody').addEventListener('click', (e) => {
     if (window.AndroidBridge?.downloadSftp) {
       window.AndroidBridge.downloadSftp(path, state.activeDeviceTabId || 'default');
     } else {
-      location.href = `/api/sftp/download?path=${encodeURIComponent(path)}&sessionId=${encodeURIComponent(state.activeDeviceTabId || 'default')}`;
+      location.href = `/api/sftp/download?path=${encodeURIComponent(path)}&sessionId=${encodeURIComponent(state.activeDeviceTabId || 'default')}&token=${encodeURIComponent(getPanelToken())}`;
     }
   } else if (action === 'delete') deleteSftpItem(path, btn.dataset.type, btn.dataset.name);
 });
@@ -2685,7 +2820,7 @@ function renderPasswords() {
         </div>
         <div class="pass-cred-row">
           <span class="pass-cred-label">Пароль</span>
-          <span class="pass-val mono">${shown ? escapeHtml(p.password) : '••••••••'}</span>
+          <span class="pass-val mono">${shown ? escapeHtml(state.revealedPasswords.get(p.id)) : '••••••••'}</span>
           <div class="pass-cred-actions">
             <button type="button" class="btn btn-ghost btn-sm" data-pass-action="toggle" data-id="${escapeHtml(p.id)}">${shown ? 'Скрыть' : 'Показ.'}</button>
             <button type="button" class="btn btn-ghost btn-sm" data-pass-action="copy-pass" data-id="${escapeHtml(p.id)}">Копир.</button>
@@ -2705,14 +2840,32 @@ $('#passTableBody').addEventListener('click', async (e) => {
   const entry = state.passwords.find((x) => x.id === id);
   if (action === 'copy-user' && entry) copyText(entry.username);
   else if (action === 'toggle') {
-    if (state.revealedPasswords.has(id)) state.revealedPasswords.delete(id);
-    else state.revealedPasswords.add(id);
-    renderPasswords();
-  } else if (action === 'copy-pass' && entry) copyText(entry.password);
-  else if (action === 'delete') {
+    if (state.revealedPasswords.has(id)) {
+      state.revealedPasswords.delete(id);
+      renderPasswords();
+    } else {
+      try {
+        const res = await api(`/api/passwords/${encodeURIComponent(id)}/reveal`, { method: 'POST' });
+        state.revealedPasswords.set(id, res.password || '');
+        renderPasswords();
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    }
+  } else if (action === 'copy-pass' && entry) {
+    try {
+      const secret = state.revealedPasswords.has(id)
+        ? state.revealedPasswords.get(id)
+        : (await api(`/api/passwords/${encodeURIComponent(id)}/reveal`, { method: 'POST' })).password;
+      copyText(secret);
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  } else if (action === 'delete') {
     if (!confirm('Удалить эту запись пароля?')) return;
     try {
       await api(`/api/passwords/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      state.revealedPasswords.delete(id);
       state.passwords = state.passwords.filter((p) => p.id !== id);
       renderPasswords();
       toast('Запись удалена');
@@ -2724,9 +2877,15 @@ $('#passTableBody').addEventListener('click', async (e) => {
 
 $('#passSearch').addEventListener('input', renderPasswords);
 
-$('#btnExportPass').addEventListener('click', () => {
-  saveFileNativeOrBlob(`terminator-passwords-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(state.passwords, null, 2));
-  toast('Пароли экспортированы');
+$('#btnExportPass').addEventListener('click', async () => {
+  if (!confirm('Экспортировать все пароли в открытый JSON-файл?')) return;
+  try {
+    const res = await api('/api/passwords/export', { method: 'POST' });
+    saveFileNativeOrBlob(`terminator-passwords-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(res.items || [], null, 2));
+    toast('Пароли экспортированы');
+  } catch (err) {
+    toast(err.message, 'err');
+  }
 });
 $('#btnImportPass').addEventListener('click', () => $('#inpImportPass').click());
 $('#inpImportPass').addEventListener('change', async (e) => {

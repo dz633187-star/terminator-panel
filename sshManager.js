@@ -2,24 +2,55 @@ const fs = require('fs');
 const os = require('os');
 const net = require('net');
 const path = require('path');
+const crypto = require('crypto');
 const { execFile } = require('child_process');
 const { Client } = require('ssh2');
+const storage = require('./lib/storage');
 
-function tcpProbe(host, port, timeoutMs = 1800) {
+function makeSupersededError(message = 'Операция отменена: SSH-сессия была переподключена или закрыта') {
+  const err = new Error(message);
+  err.code = 'CONNECTION_SUPERSEDED';
+  return err;
+}
+
+function parseHostKeyBuffer(rawKey) {
+  const buf = Buffer.isBuffer(rawKey)
+    ? rawKey
+    : (rawKey instanceof Uint8Array ? Buffer.from(rawKey) : Buffer.from(String(rawKey || ''), 'binary'));
+  let keyType = 'unknown';
+  if (buf.length >= 4) {
+    const typeLen = buf.readUInt32BE(0);
+    if (typeLen > 0 && typeLen <= 64 && 4 + typeLen <= buf.length) {
+      const candidate = buf.subarray(4, 4 + typeLen).toString('ascii');
+      if (/^[a-zA-Z0-9._@-]+$/.test(candidate)) {
+        keyType = candidate;
+      }
+    }
+  }
+  const fingerprint = `SHA256:${crypto.createHash('sha256').update(buf).digest('base64').replace(/=+$/, '')}`;
+  const keyBase64 = buf.toString('base64');
+  return { keyType, fingerprint, keyBase64 };
+}
+
+function tcpProbe(host, port, timeoutMs = 1800, signal = null) {
   return new Promise((resolve) => {
     const cleanHost = String(host || '').trim();
     const targetPort = Number(port) || 22;
-    if (!cleanHost) return resolve({ ok: false, latencyMs: Infinity });
+    if (!cleanHost) return resolve({ ok: false, aborted: false, latencyMs: Infinity });
+    if (signal && signal.aborted) return resolve({ ok: false, aborted: true, latencyMs: 0 });
     const started = Date.now();
     const socket = net.createConnection({ host: cleanHost, port: targetPort });
     let done = false;
-    const finish = (ok) => {
+    const onAbort = () => finish(false, true);
+    const finish = (ok, aborted = false) => {
       if (done) return;
       done = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
       socket.removeAllListeners();
       try { socket.destroy(); } catch (_) {}
-      resolve({ ok, latencyMs: Date.now() - started });
+      resolve({ ok, aborted, latencyMs: Date.now() - started });
     };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
     socket.setTimeout(timeoutMs);
     socket.once('connect', () => finish(true));
     socket.once('timeout', () => finish(false));
@@ -27,11 +58,12 @@ function tcpProbe(host, port, timeoutMs = 1800) {
   });
 }
 
-async function resolveBestHost(primaryHost, secondaryHost, port, timeoutMs = 1800) {
+async function resolveBestHost(primaryHost, secondaryHost, port, timeoutMs = 1800, signal = null) {
   const h1 = String(primaryHost || '').trim();
   const h2 = String(secondaryHost || '').trim();
-  if (!h1) return h2;
-  if (!h2 || h2 === h1) return h1;
+  if (signal && signal.aborted) return { host: h1 || h2, aborted: true };
+  if (!h1) return { host: h2, aborted: false };
+  if (!h2 || h2 === h1) return { host: h1, aborted: false };
 
   return new Promise((resolve) => {
     let settled = false;
@@ -41,26 +73,30 @@ async function resolveBestHost(primaryHost, secondaryHost, port, timeoutMs = 180
     let h2Ok = false;
     let graceTimer = null;
 
-    const done = (chosen) => {
+    const onAbort = () => done(h1, true);
+    const done = (chosen, aborted = false) => {
       if (settled) return;
       settled = true;
       if (graceTimer) clearTimeout(graceTimer);
-      resolve(chosen);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve({ host: chosen, aborted });
     };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
-    tcpProbe(h1, port, timeoutMs).then((res) => {
+    tcpProbe(h1, port, timeoutMs, signal).then((res) => {
+      if (res.aborted) return done(h1, true);
       h1Done = true;
       h1Ok = res.ok;
       if (res.ok) return done(h1);
       if (h2Done) return done(h2Ok ? h2 : h1);
     });
 
-    tcpProbe(h2, port, timeoutMs).then((res) => {
+    tcpProbe(h2, port, timeoutMs, signal).then((res) => {
+      if (res.aborted) return done(h1, true);
       h2Done = true;
       h2Ok = res.ok;
       if (res.ok) {
         if (h1Done && !h1Ok) return done(h2);
-        // Give primary (LAN) IP a brief 60ms grace window if both are reachable simultaneously
         graceTimer = setTimeout(() => {
           if (!h1Ok) done(h2);
         }, 60);
@@ -74,6 +110,9 @@ async function resolveBestHost(primaryHost, secondaryHost, port, timeoutMs = 180
 class SSHSession {
   constructor(id) {
     this.id = id;
+    this.generation = 0;
+    this.connectAbortController = null;
+    this.activeOps = new Set();
     this.client = null;
     this.pendingClient = null;
     this.connectingPromise = null;
@@ -122,6 +161,7 @@ class SSHManager {
     const s = this.getSession(sessionId);
     return {
       sessionId: s.id,
+      generation: s.generation,
       connected: s.connected,
       connecting: s.connecting,
       host: s.config.host,
@@ -134,28 +174,57 @@ class SSHManager {
     };
   }
 
-  disconnect(sessionId = 'default') {
+  disconnect(sessionId = 'default', reason = '') {
     const s = this.getSession(sessionId);
-    if (s.pendingClient && s.pendingClient !== s.client) {
-      try {
-        s.pendingClient.end();
-      } catch (_) {}
+    // Advance generation first so any late async callback becomes a no-op
+    s.generation += 1;
+
+    if (s.connectAbortController) {
+      try { s.connectAbortController.abort(); } catch (_) {}
+      s.connectAbortController = null;
     }
+
+    const cancelErr = makeSupersededError(reason || undefined);
+    const ops = Array.from(s.activeOps);
+    s.activeOps.clear();
+    for (const cancel of ops) {
+      try { cancel(cancelErr); } catch (_) {}
+    }
+
+    const oldPending = s.pendingClient;
+    const oldClient = s.client;
     s.pendingClient = null;
+    s.client = null;
     s.connectingPromise = null;
-    if (s.client) {
-      try {
-        s.client.end();
-      } catch (_) {}
-      s.client = null;
-    }
     s.connected = false;
     s.connecting = false;
     s.staticInfo = null;
     s.prevCpuStat = null;
+
+    if (oldPending && oldPending !== oldClient) {
+      try { oldPending.end(); } catch (_) {}
+      try { oldPending.destroy(); } catch (_) {}
+    }
+    if (oldClient) {
+      try { oldClient.end(); } catch (_) {}
+      try { oldClient.destroy(); } catch (_) {}
+    }
   }
 
-  async connect({ sessionId = 'default', host, host2, port, username, password, passphrase, useKey = true, forceReconnect = false } = {}) {
+  connect({
+    sessionId = 'default',
+    host,
+    host2,
+    port,
+    username,
+    password,
+    passphrase,
+    useKey = true,
+    forceReconnect = false,
+    trustHostKey = false,
+    replaceHostKey = false,
+    expectedFingerprint = '',
+  } = {}) {
     const s = this.getSession(sessionId);
     const targetPrimary = host !== undefined && host !== null && String(host).trim() !== ''
       ? String(host).trim()
@@ -190,129 +259,278 @@ class SSHManager {
       return s.connectingPromise;
     }
 
-    const targetHost = await resolveBestHost(targetPrimary, targetHost2, targetPort);
+    // Synchronously supersede any previous connection/attempt BEFORE any await
+    this.disconnect(sessionId, 'Переподключение к новому SSH-серверу');
 
-    this.disconnect(sessionId);
+    const gen = s.generation;
+    const abortController = new AbortController();
+    s.connectAbortController = abortController;
 
     s.config.primaryHost = targetPrimary;
     s.config.host2 = targetHost2;
-    s.config.host = targetHost;
+    s.config.host = targetPrimary;
     s.config.port = targetPort;
     s.config.username = targetUser;
 
     s.connecting = true;
     s.lastError = null;
 
-    const connectConfig = {
-      host: s.config.host,
-      primaryHost: s.config.primaryHost || s.config.host,
-      host2: s.config.host2 || '',
-      port: s.config.port,
-      username: s.config.username,
-      readyTimeout: 15000,
-      keepaliveInterval: 15000,
-      keepaliveCountMax: 4,
-    };
-
-    if (password) {
-      connectConfig.password = password;
-    }
-
-    if (useKey && !password) {
-      const keys = this.getAvailableKeys();
-      if (keys.length > 0) {
-        connectConfig.privateKey = fs.readFileSync(keys[0]);
-        if (passphrase) connectConfig.passphrase = passphrase;
-      } else if (process.env.SSH_AUTH_SOCK) {
-        connectConfig.agent = process.env.SSH_AUTH_SOCK;
+    const promise = (async () => {
+      const resolved = await resolveBestHost(targetPrimary, targetHost2, targetPort, 1800, abortController.signal);
+      if (resolved.aborted || abortController.signal.aborted || s.generation !== gen) {
+        throw makeSupersededError();
       }
-    } else if (useKey && password) {
-      const keys = this.getAvailableKeys();
-      if (keys.length > 0) {
-        connectConfig.privateKey = fs.readFileSync(keys[0]);
-        if (passphrase) connectConfig.passphrase = passphrase;
+
+      const targetHost = resolved.host;
+      s.config.host = targetHost;
+
+      const connectConfig = {
+        host: targetHost,
+        primaryHost: targetPrimary,
+        host2: targetHost2,
+        port: targetPort,
+        username: targetUser,
+        readyTimeout: 15000,
+        keepaliveInterval: 15000,
+        keepaliveCountMax: 4,
+      };
+
+      if (password) {
+        connectConfig.password = password;
       }
-    }
 
-    const promise = new Promise((resolve, reject) => {
-      const conn = new Client();
-      s.pendingClient = conn;
-      let settled = false;
+      if (useKey && !password) {
+        const keys = this.getAvailableKeys();
+        if (keys.length > 0) {
+          connectConfig.privateKey = fs.readFileSync(keys[0]);
+          if (passphrase) connectConfig.passphrase = passphrase;
+        } else if (process.env.SSH_AUTH_SOCK) {
+          connectConfig.agent = process.env.SSH_AUTH_SOCK;
+        }
+      } else if (useKey && password) {
+        const keys = this.getAvailableKeys();
+        if (keys.length > 0) {
+          connectConfig.privateKey = fs.readFileSync(keys[0]);
+          if (passphrase) connectConfig.passphrase = passphrase;
+        }
+      }
 
-      conn.on('ready', () => {
-        if (s.pendingClient === conn) s.pendingClient = null;
+      return new Promise((resolve, reject) => {
+        if (s.generation !== gen || abortController.signal.aborted) {
+          return reject(makeSupersededError());
+        }
+
+        const conn = new Client();
+        s.pendingClient = conn;
+        let settled = false;
+        let hostKeyError = null;
+
+        const rejectOnce = (err) => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        };
+
+        const cancelPending = (cancelErr) => {
+          try { conn.end(); } catch (_) {}
+          try { conn.destroy(); } catch (_) {}
+          rejectOnce(cancelErr || makeSupersededError());
+        };
+        s.activeOps.add(cancelPending);
+
+        const cleanupOp = () => {
+          s.activeOps.delete(cancelPending);
+        };
+
+        connectConfig.hostVerifier = (rawKey) => {
+          if (s.generation !== gen || abortController.signal.aborted) {
+            return false;
+          }
+          try {
+            const { keyType, fingerprint, keyBase64 } = parseHostKeyBuffer(rawKey);
+            const hostPortKey = `${targetHost}:${targetPort}`;
+            const known = storage.readKnownHosts();
+            const existing = known[hostPortKey];
+
+            if (existing && existing.fingerprint) {
+              if (existing.fingerprint === fingerprint && existing.keyBase64 === keyBase64) {
+                return true;
+              }
+              if (trustHostKey && replaceHostKey && expectedFingerprint === fingerprint) {
+                known[hostPortKey] = {
+                  host: targetHost,
+                  port: targetPort,
+                  keyType,
+                  fingerprint,
+                  keyBase64,
+                  trustedAt: new Date().toISOString(),
+                };
+                storage.writeKnownHosts(known);
+                return true;
+              }
+              hostKeyError = {
+                code: 'HOST_KEY_MISMATCH',
+                host: targetHost,
+                port: targetPort,
+                keyType,
+                fingerprint,
+                oldKeyType: existing.keyType || 'unknown',
+                oldFingerprint: existing.fingerprint,
+                oldTrustedAt: existing.trustedAt || '',
+                message: 'ВНИМАНИЕ: Отпечаток SSH-ключа сервера ИЗМЕНИЛСЯ! Подключение заблокировано до проверки.',
+              };
+              return false;
+            }
+
+            if (trustHostKey && expectedFingerprint === fingerprint) {
+              known[hostPortKey] = {
+                host: targetHost,
+                port: targetPort,
+                keyType,
+                fingerprint,
+                keyBase64,
+                trustedAt: new Date().toISOString(),
+              };
+              storage.writeKnownHosts(known);
+              return true;
+            }
+
+            hostKeyError = {
+              code: 'HOST_KEY_UNTRUSTED',
+              host: targetHost,
+              port: targetPort,
+              keyType,
+              fingerprint,
+              message: 'Неизвестный SSH-ключ сервера. Подтвердите отпечаток перед первым подключением.',
+            };
+            return false;
+          } catch (err) {
+            hostKeyError = {
+              code: 'HOST_KEY_UNTRUSTED',
+              host: targetHost,
+              port: targetPort,
+              keyType: 'unknown',
+              fingerprint: '',
+              message: err.message || 'Не удалось проверить SSH-ключ сервера',
+            };
+            return false;
+          }
+        };
+
+        const makeRejectError = (fallbackErr) => {
+          if (hostKeyError) {
+            const hkErr = new Error(hostKeyError.message);
+            hkErr.code = hostKeyError.code;
+            hkErr.hostKey = hostKeyError;
+            return hkErr;
+          }
+          return fallbackErr;
+        };
+
+        conn.on('ready', () => {
+          cleanupOp();
+          if (s.generation !== gen) {
+            try { conn.end(); } catch (_) {}
+            try { conn.destroy(); } catch (_) {}
+            return rejectOnce(makeSupersededError());
+          }
+          if (s.connectAbortController === abortController) s.connectAbortController = null;
+          if (s.pendingClient === conn) s.pendingClient = null;
+          s.connectingPromise = null;
+          s.client = conn;
+          s.connected = true;
+          s.connecting = false;
+          s.lastError = null;
+          if (!settled) {
+            settled = true;
+            resolve(this.getStatus(sessionId));
+          }
+        });
+
+        conn.on('error', (err) => {
+          cleanupOp();
+          if (s.generation !== gen) {
+            return rejectOnce(makeSupersededError());
+          }
+          const finalErr = makeRejectError(err);
+          const isCurrent = s.client === conn || s.pendingClient === conn;
+          if (isCurrent) {
+            s.connected = false;
+            s.connecting = false;
+            s.lastError = finalErr.message || 'SSH connection error';
+            if (s.client === conn) s.client = null;
+            if (s.pendingClient === conn) s.pendingClient = null;
+            if (s.connectAbortController === abortController) s.connectAbortController = null;
+            s.connectingPromise = null;
+          }
+          rejectOnce(finalErr);
+        });
+
+        conn.on('end', () => {
+          cleanupOp();
+          if (s.generation !== gen) return;
+          const isCurrent = s.client === conn || s.pendingClient === conn;
+          if (isCurrent) {
+            s.connected = false;
+            s.connecting = false;
+            if (s.client === conn) s.client = null;
+            if (s.pendingClient === conn) s.pendingClient = null;
+            if (s.connectAbortController === abortController) s.connectAbortController = null;
+            s.connectingPromise = null;
+          }
+        });
+
+        conn.on('close', () => {
+          cleanupOp();
+          if (s.generation !== gen) {
+            return rejectOnce(makeSupersededError());
+          }
+          const finalErr = makeRejectError(new Error(s.lastError || 'SSH connection closed'));
+          const isCurrent = s.client === conn || s.pendingClient === conn;
+          if (isCurrent) {
+            s.connected = false;
+            s.connecting = false;
+            if (hostKeyError) s.lastError = finalErr.message;
+            if (s.client === conn) s.client = null;
+            if (s.pendingClient === conn) s.pendingClient = null;
+            if (s.connectAbortController === abortController) s.connectAbortController = null;
+            s.connectingPromise = null;
+          }
+          rejectOnce(finalErr);
+        });
+
+        conn.on('keyboard-interactive', (_name, _instructions, _lang, _prompts, finish) => {
+          if (s.generation !== gen) {
+            try { finish([]); } catch (_) {}
+            return;
+          }
+          finish(password ? [password] : []);
+        });
+
+        try {
+          conn.connect(connectConfig);
+        } catch (err) {
+          cleanupOp();
+          if (s.generation === gen) {
+            if (s.pendingClient === conn) s.pendingClient = null;
+            if (s.connectAbortController === abortController) s.connectAbortController = null;
+            s.connectingPromise = null;
+            s.connecting = false;
+            s.lastError = err.message;
+          }
+          rejectOnce(s.generation === gen ? err : makeSupersededError());
+        }
+      });
+    })();
+
+    // Ensure promise identity isn't clobbered if superseded synchronously inside catch
+    s.connectingPromise = promise;
+    promise.catch(() => {
+      if (s.generation === gen && s.connectingPromise === promise) {
         s.connectingPromise = null;
-        s.client = conn;
-        s.connected = true;
-        s.connecting = false;
-        s.lastError = null;
-        if (!settled) {
-          settled = true;
-          resolve(this.getStatus(sessionId));
-        }
-      });
-
-      conn.on('error', (err) => {
-        const isCurrent = s.client === conn || s.pendingClient === conn;
-        if (isCurrent) {
-          s.connected = false;
-          s.connecting = false;
-          s.lastError = err.message || 'SSH connection error';
-          if (s.client === conn) s.client = null;
-          if (s.pendingClient === conn) s.pendingClient = null;
-          s.connectingPromise = null;
-        }
-        if (!settled) {
-          settled = true;
-          reject(err);
-        }
-      });
-
-      conn.on('end', () => {
-        const isCurrent = s.client === conn || s.pendingClient === conn;
-        if (isCurrent) {
-          s.connected = false;
-          s.connecting = false;
-          if (s.client === conn) s.client = null;
-          if (s.pendingClient === conn) s.pendingClient = null;
-          s.connectingPromise = null;
-        }
-      });
-
-      conn.on('close', () => {
-        const isCurrent = s.client === conn || s.pendingClient === conn;
-        if (isCurrent) {
-          s.connected = false;
-          s.connecting = false;
-          if (s.client === conn) s.client = null;
-          if (s.pendingClient === conn) s.pendingClient = null;
-          s.connectingPromise = null;
-        }
-        if (!settled) {
-          settled = true;
-          reject(new Error(s.lastError || 'SSH connection closed'));
-        }
-      });
-
-      conn.on('keyboard-interactive', (_name, _instructions, _lang, _prompts, finish) => {
-        finish(password ? [password] : []);
-      });
-
-      try {
-        conn.connect(connectConfig);
-      } catch (err) {
-        if (s.pendingClient === conn) s.pendingClient = null;
-        s.connectingPromise = null;
-        s.connecting = false;
-        s.lastError = err.message;
-        if (!settled) {
-          settled = true;
-          reject(err);
-        }
       }
     });
-
-    s.connectingPromise = promise;
     return promise;
   }
 
@@ -333,12 +551,58 @@ class SSHManager {
     });
   }
 
-  async installPublicKey({ sessionId = 'default', host, host2, port, username, password }) {
+  listKnownHosts() {
+    const known = storage.readKnownHosts();
+    return Object.entries(known).map(([key, v]) => ({
+      key,
+      host: v.host || key.split(':')[0],
+      port: Number(v.port) || Number(key.split(':')[1]) || 22,
+      keyType: v.keyType || 'unknown',
+      fingerprint: v.fingerprint || '',
+      trustedAt: v.trustedAt || '',
+    }));
+  }
+
+  removeKnownHost(host, port = 22) {
+    const cleanHost = String(host || '').trim();
+    const cleanPort = Number(port) || 22;
+    const key = `${cleanHost}:${cleanPort}`;
+    const known = storage.readKnownHosts();
+    const existed = Object.prototype.hasOwnProperty.call(known, key);
+    if (existed) {
+      delete known[key];
+      storage.writeKnownHosts(known);
+    }
+    return existed;
+  }
+
+  async installPublicKey({
+    sessionId = 'default',
+    host,
+    host2,
+    port,
+    username,
+    password,
+    trustHostKey = false,
+    replaceHostKey = false,
+    expectedFingerprint = '',
+  }) {
     const s = this.getSession(sessionId);
     const { pubKey } = await this.ensureLocalKeyPair();
     if (!s.connected) {
       if (!password) throw new Error('Для установки ключа введите пароль SSH');
-      await this.connect({ sessionId, host, host2, port, username, password, useKey: false });
+      await this.connect({
+        sessionId,
+        host,
+        host2,
+        port,
+        username,
+        password,
+        useKey: false,
+        trustHostKey,
+        replaceHostKey,
+        expectedFingerprint,
+      });
     }
     const safePub = pubKey.replace(/'/g, "'\\''");
     const cmd = [
@@ -362,43 +626,62 @@ class SSHManager {
         return reject(new Error('NOT_CONNECTED'));
       }
 
+      const gen = s.generation;
+      const client = s.client;
       let stdout = '';
       let stderr = '';
       let settled = false;
+      let activeStream = null;
+
+      const finish = (err, result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        s.activeOps.delete(cancelOp);
+        if (err) reject(err);
+        else resolve(result);
+      };
+
+      const cancelOp = (cancelErr) => {
+        try { activeStream?.close(); } catch (_) {}
+        try { activeStream?.destroy(); } catch (_) {}
+        finish(cancelErr || makeSupersededError());
+      };
+      s.activeOps.add(cancelOp);
 
       const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          reject(new Error('SSH command timed out'));
-        }
+        try { activeStream?.close(); } catch (_) {}
+        finish(new Error('SSH command timed out'));
       }, timeoutMs);
 
-      s.client.exec(command, (err, stream) => {
-        if (err) {
-          clearTimeout(timer);
-          if (!settled) {
-            settled = true;
-            reject(err);
+      try {
+        client.exec(command, (err, stream) => {
+          if (settled || s.generation !== gen) {
+            try { stream?.close(); } catch (_) {}
+            try { stream?.destroy(); } catch (_) {}
+            return finish(makeSupersededError());
           }
-          return;
-        }
-
-        stream.on('close', (code) => {
-          clearTimeout(timer);
-          if (!settled) {
-            settled = true;
-            resolve({ code, stdout, stderr });
+          if (err) {
+            return finish(err);
           }
-        });
+          activeStream = stream;
 
-        stream.on('data', (data) => {
-          stdout += data.toString('utf8');
-        });
+          stream.on('close', (code) => {
+            if (s.generation !== gen) return finish(makeSupersededError());
+            finish(null, { code, stdout, stderr });
+          });
 
-        stream.stderr.on('data', (data) => {
-          stderr += data.toString('utf8');
+          stream.on('data', (data) => {
+            stdout += data.toString('utf8');
+          });
+
+          stream.stderr.on('data', (data) => {
+            stderr += data.toString('utf8');
+          });
         });
-      });
+      } catch (err) {
+        finish(s.generation !== gen ? makeSupersededError() : err);
+      }
     });
   }
 
@@ -408,10 +691,33 @@ class SSHManager {
       if (!s.client || !s.connected) {
         return reject(new Error('NOT_CONNECTED'));
       }
-      s.client.sftp((err, sftp) => {
-        if (err) return reject(err);
-        resolve(sftp);
-      });
+      const gen = s.generation;
+      const client = s.client;
+      let settled = false;
+
+      const finish = (err, sftp) => {
+        if (settled) return;
+        settled = true;
+        s.activeOps.delete(cancelOp);
+        if (err) reject(err);
+        else resolve(sftp);
+      };
+
+      const cancelOp = (cancelErr) => finish(cancelErr || makeSupersededError());
+      s.activeOps.add(cancelOp);
+
+      try {
+        client.sftp((err, sftp) => {
+          if (settled || s.generation !== gen) {
+            try { sftp?.end(); } catch (_) {}
+            return finish(makeSupersededError());
+          }
+          if (err) return finish(err);
+          finish(null, sftp);
+        });
+      } catch (err) {
+        finish(s.generation !== gen ? makeSupersededError() : err);
+      }
     });
   }
 
@@ -428,32 +734,64 @@ class SSHManager {
       ws.close();
       return;
     }
-    s.client.exec(`docker logs -f --tail 120 --timestamps ${safeId} 2>&1`, (err, stream) => {
+    const gen = s.generation;
+    const client = s.client;
+    let activeStream = null;
+    let closed = false;
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      s.activeOps.delete(cancelOp);
+    };
+
+    const cancelOp = () => {
+      cleanup();
+      try { activeStream?.close(); } catch (_) {}
+      try {
+        if (ws.readyState === 1) {
+          ws.send(JSON.stringify({ type: 'error', message: 'SSH-сессия переподключена или закрыта' }));
+          ws.close();
+        }
+      } catch (_) {}
+    };
+    s.activeOps.add(cancelOp);
+
+    ws.on('close', () => {
+      cleanup();
+      try { activeStream?.close(); } catch (_) {}
+    });
+
+    client.exec(`docker logs -f --tail 120 --timestamps ${safeId} 2>&1`, (err, stream) => {
+      if (closed || s.generation !== gen) {
+        try { stream?.close(); } catch (_) {}
+        return cancelOp();
+      }
       if (err) {
-        ws.send(JSON.stringify({ type: 'error', message: err.message }));
-        ws.close();
+        cleanup();
+        if (ws.readyState === 1) {
+          ws.send(JSON.stringify({ type: 'error', message: err.message }));
+          ws.close();
+        }
         return;
       }
+      activeStream = stream;
       stream.on('data', (data) => {
-        if (ws.readyState === 1) {
+        if (s.generation === gen && ws.readyState === 1) {
           ws.send(JSON.stringify({ type: 'data', data: data.toString('utf8') }));
         }
       });
       stream.stderr.on('data', (data) => {
-        if (ws.readyState === 1) {
+        if (s.generation === gen && ws.readyState === 1) {
           ws.send(JSON.stringify({ type: 'data', data: data.toString('utf8') }));
         }
       });
       stream.on('close', () => {
+        cleanup();
         if (ws.readyState === 1) {
           ws.send(JSON.stringify({ type: 'exit' }));
           ws.close();
         }
-      });
-      ws.on('close', () => {
-        try {
-          stream.close();
-        } catch (_) {}
       });
     });
   }
@@ -466,13 +804,64 @@ class SSHManager {
       return;
     }
 
-    s.client.shell({ term: 'xterm-256color', cols, rows }, (err, stream) => {
+    const gen = s.generation;
+    const client = s.client;
+    let activeStream = null;
+    let flushTimer = null;
+    let resumeTimer = null;
+    let closed = false;
+
+    const clearTimers = () => {
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (resumeTimer) {
+        clearInterval(resumeTimer);
+        resumeTimer = null;
+      }
+    };
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      clearTimers();
+      s.activeOps.delete(cancelOp);
+    };
+
+    const cancelOp = () => {
+      cleanup();
+      try { activeStream?.end(); } catch (_) {}
+      try { activeStream?.close(); } catch (_) {}
+      try {
+        if (ws.readyState === 1) {
+          ws.send(JSON.stringify({ type: 'error', message: 'SSH-сессия переподключена или закрыта' }));
+          ws.close();
+        }
+      } catch (_) {}
+    };
+    s.activeOps.add(cancelOp);
+
+    ws.on('close', () => {
+      cleanup();
+      try { activeStream?.end(); } catch (_) {}
+    });
+
+    client.shell({ term: 'xterm-256color', cols, rows }, (err, stream) => {
+      if (closed || s.generation !== gen) {
+        try { stream?.end(); } catch (_) {}
+        return cancelOp();
+      }
       if (err) {
-        ws.send(JSON.stringify({ type: 'error', message: err.message }));
-        ws.close();
+        cleanup();
+        if (ws.readyState === 1) {
+          ws.send(JSON.stringify({ type: 'error', message: err.message }));
+          ws.close();
+        }
         return;
       }
 
+      activeStream = stream;
       ws.send(JSON.stringify({ type: 'ready' }));
 
       if (initialCommand) {
@@ -481,20 +870,7 @@ class SSHManager {
 
       let pendingChunks = [];
       let pendingBytes = 0;
-      let flushTimer = null;
       let paused = false;
-      let resumeTimer = null;
-
-      const clearTimers = () => {
-        if (flushTimer) {
-          clearTimeout(flushTimer);
-          flushTimer = null;
-        }
-        if (resumeTimer) {
-          clearInterval(resumeTimer);
-          resumeTimer = null;
-        }
-      };
 
       const flush = () => {
         if (flushTimer) {
@@ -514,7 +890,7 @@ class SSHManager {
           try { stream.pause(); } catch (_) {}
           if (!resumeTimer) {
             resumeTimer = setInterval(() => {
-              if (ws.readyState !== 1) {
+              if (ws.readyState !== 1 || closed) {
                 clearInterval(resumeTimer);
                 resumeTimer = null;
                 return;
@@ -531,7 +907,7 @@ class SSHManager {
       };
 
       const enqueue = (data) => {
-        if (ws.readyState !== 1) return;
+        if (s.generation !== gen || ws.readyState !== 1) return;
         const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
         pendingChunks.push(chunk);
         pendingBytes += chunk.length;
@@ -548,7 +924,7 @@ class SSHManager {
 
       stream.on('close', () => {
         flush();
-        clearTimers();
+        cleanup();
         if (ws.readyState === 1) {
           ws.send(JSON.stringify({ type: 'exit' }));
           ws.close();
@@ -556,6 +932,7 @@ class SSHManager {
       });
 
       ws.on('message', (raw, isBinary) => {
+        if (closed || s.generation !== gen) return;
         if (isBinary) {
           stream.write(raw);
           return;
@@ -567,13 +944,6 @@ class SSHManager {
           } else if (msg.type === 'resize' && msg.cols && msg.rows) {
             stream.setWindow(Number(msg.rows), Number(msg.cols), 0, 0);
           }
-        } catch (_) {}
-      });
-
-      ws.on('close', () => {
-        clearTimers();
-        try {
-          stream.end();
         } catch (_) {}
       });
     });

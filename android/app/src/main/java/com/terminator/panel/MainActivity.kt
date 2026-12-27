@@ -17,6 +17,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.Toast
+import java.security.SecureRandom
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -32,6 +33,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var sshManager: SshManager
     private lateinit var apiHandler: PanelApiHandler
     private lateinit var server: LocalHttpWsServer
+    private lateinit var authToken: String
     private lateinit var webView: WebView
     private lateinit var rootContainer: FrameLayout
 
@@ -103,10 +105,14 @@ class MainActivity : AppCompatActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         applySystemBarsTheme("dark")
 
+        val tokenBytes = ByteArray(32)
+        SecureRandom().nextBytes(tokenBytes)
+        authToken = tokenBytes.joinToString("") { "%02x".format(it) }
+
         store = DataStore(this)
         sshManager = SshManager(store)
         apiHandler = PanelApiHandler(store, sshManager)
-        server = LocalHttpWsServer(assets, apiHandler) { path, query, ws ->
+        server = LocalHttpWsServer(assets, apiHandler, authToken) { path, query, ws ->
             val sessionId = query["sessionId"] ?: "default"
             when (path) {
                 "/ws/ssh" -> {
@@ -236,6 +242,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     inner class AndroidBridge {
+        @JavascriptInterface
+        fun getAuthToken(): String = authToken
+
         @JavascriptInterface
         fun copyToClipboard(text: String) {
             runOnUiThread {

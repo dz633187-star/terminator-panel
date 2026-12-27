@@ -1,11 +1,12 @@
 {
   "name": "terminator-dashboard",
-  "version": "1.6.1",
+  "version": "1.7.0",
   "description": "Control panel for terminator@192.168.1.25 (SSH, Docker, Sites)",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "server": "node server.js"
+    "server": "node server.js",
+    "test": "node --test tests/*.test.js"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",

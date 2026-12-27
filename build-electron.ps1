@@ -27,10 +27,11 @@ $AppDir = Join-Path $OutDir "resources\app"
 New-Item -ItemType Directory -Path $AppDir -Force | Out-Null
 
 Write-Host "Копирование файлов приложения..."
-foreach ($f in @("main.js", "server.js", "sshManager.js", "package.json", "README.md", "LICENSE")) {
+foreach ($f in @("main.js", "server.js", "sshManager.js", "vault.js", "package.json", "README.md", "LICENSE")) {
     $src = Join-Path $Root $f
     if (Test-Path $src) { Copy-Item $src (Join-Path $AppDir $f) -Force }
 }
+Copy-Item (Join-Path $Root "lib") $AppDir -Recurse -Force
 Copy-Item (Join-Path $Root "public") $AppDir -Recurse -Force
 
 Write-Host "Копирование node_modules..."
