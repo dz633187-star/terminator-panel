@@ -320,13 +320,13 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     val detectRes = sshManager.exec(
-                        "if command -v zip >/dev/null 2>&1; then echo zip; elif command -v tar >/dev/null 2>&1; then echo tar; else echo none; fi",
+                        "if command -v python3 >/dev/null 2>&1; then echo pyzip; elif command -v zip >/dev/null 2>&1; then echo zip; elif command -v tar >/dev/null 2>&1; then echo tar; else echo none; fi",
                         5000,
                         sid
                     )
                     val tool = detectRes.stdout.trim().split(Regex("\\s+")).firstOrNull() ?: "none"
-                    if (tool != "zip" && tool != "tar") {
-                        throw IllegalStateException("На сервере не найдены утилиты zip или tar")
+                    if (tool != "pyzip" && tool != "zip" && tool != "tar") {
+                        throw IllegalStateException("На сервере не найдены утилиты python3, zip или tar")
                     }
                     val quote: (String) -> String = { s -> "'" + s.replace("'", "'\\''") + "'" }
                     val isRoot = archivePath == "/"
@@ -334,11 +334,12 @@ class MainActivity : AppCompatActivity() {
                     val targetName = if (isRoot) "." else archivePath.substringAfterLast('/')
                     val displayName = (if (cleanPath == "/") "root" else cleanPath.substringAfterLast('/'))
                         .replace(Regex("[\\\\/]"), "_").ifBlank { "folder" }
-                    val filename = if (tool == "zip") "$displayName.zip" else "$displayName.tar.gz"
-                    val cmd = if (tool == "zip") {
-                        "cd ${quote(parentDir)} && zip -q -r - -- ${quote(targetName)}"
-                    } else {
-                        "tar -czf - -C ${quote(parentDir)} -- ${quote(targetName)}"
+                    val isZip = tool == "pyzip" || tool == "zip"
+                    val filename = if (isZip) "$displayName.zip" else "$displayName.tar.gz"
+                    val cmd = when (tool) {
+                        "pyzip" -> "python3 -c ${quote(SFTP_PYZIP_SCRIPT)} ${quote(parentDir)} ${quote(targetName)}"
+                        "zip" -> "LOC=\$(locale -a 2>/dev/null | grep -im1 -E \"^(c|en_us|ru_ru)\\.utf-?8\$\" || echo C.UTF-8); cd ${quote(parentDir)} && LC_ALL=\"\$LOC\" LANG=\"\$LOC\" zip -q -r - -- ${quote(targetName)}"
+                        else -> "tar -czf - -C ${quote(parentDir)} -- ${quote(targetName)}"
                     }
                     runOnUiThread {
                         pendingSftpPath = cleanPath

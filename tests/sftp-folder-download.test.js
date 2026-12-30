@@ -13,11 +13,16 @@ process.env.TERMINATOR_AUTH_TOKEN = 'sftp-folder-test-token-0123456789';
 
 const vault = require('../vault');
 const ssh = require('../sshManager');
+const { spawnSync } = require('child_process');
 const {
   shellSingleQuote,
   buildContentDisposition,
   normalizeRemoteDirPath,
   resolveArchivePlan,
+  sanitizeDirNames,
+  buildDirSizesCommand,
+  parseDuOutput,
+  PYZIP_SCRIPT,
 } = require('../lib/sftp');
 const { startServer, server, getSessionToken } = require('../server');
 
@@ -92,14 +97,22 @@ function createMockSshServer() {
         session.on('exec', (acceptExec, _rejectExec, info) => {
           const stream = acceptExec();
           const cmd = String(info.command || '');
-          if (cmd.includes('command -v zip') || cmd.includes('command -v tar')) {
+          if (cmd.includes('du -sb')) {
+            stream.write('MODE=b\n');
+            stream.write('4096\tdemo\n');
+            stream.write("1048576\tпапка 'тест'\n");
+            stream.exit(0);
+            stream.end();
+            return;
+          }
+          if (cmd.includes('command -v python3') || cmd.includes('command -v zip') || cmd.includes('command -v tar')) {
             stream.write(`${mockTool}\n`);
             stream.exit(0);
             stream.end();
             return;
           }
           lastArchiveCmd = cmd;
-          if (cmd.includes('zip -q -r -')) {
+          if (cmd.includes('python3 -c') || cmd.includes('zip -q -r -')) {
             stream.write(Buffer.from('PK\x03\x04MOCK_ZIP_ARCHIVE', 'binary'));
           } else if (cmd.includes('tar -czf -')) {
             stream.write(Buffer.from('\x1f\x8bMOCK_TAR_GZ_ARCHIVE', 'binary'));
@@ -222,21 +235,160 @@ test('GET /api/sftp/download-dir enforces token auth and rejects missing or non-
   assert.match(notDir.json.error, /не является папкой/i);
 });
 
-test('GET /api/sftp/download-dir streams zip with safe quoting and UTF-8 filename', async () => {
+test('GET /api/sftp/download-dir prefers python3 UTF-8 ZIP and supports zip with UTF-8 locale fallback', async () => {
   const token = getSessionToken();
-  mockTool = 'zip';
-  lastArchiveCmd = '';
-
   const target = "/srv/папка 'тест' $(id)";
-  const res = await httpGetRaw(
+
+  mockTool = 'pyzip';
+  lastArchiveCmd = '';
+  const pyRes = await httpGetRaw(
     `/api/sftp/download-dir?path=${encodeURIComponent(target)}&sessionId=sftp-dir&token=${encodeURIComponent(token)}`
   );
+  assert.equal(pyRes.status, 200);
+  assert.equal(pyRes.headers['content-type'], 'application/zip');
+  assert.equal(pyRes.headers['x-archive-format'], 'zip');
+  assert.match(pyRes.headers['content-disposition'], /filename\*=UTF-8''/);
+  assert.ok(pyRes.body.toString('binary').includes('MOCK_ZIP_ARCHIVE'));
+  assert.ok(lastArchiveCmd.startsWith('python3 -c '));
+  assert.ok(lastArchiveCmd.endsWith(` '/srv' 'папка '\\''тест'\\'' $(id)'`));
+
+  mockTool = 'zip';
+  lastArchiveCmd = '';
+  const zipRes = await httpGetRaw(
+    `/api/sftp/download-dir?path=${encodeURIComponent(target)}&sessionId=sftp-dir&token=${encodeURIComponent(token)}`
+  );
+  assert.equal(zipRes.status, 200);
+  assert.equal(zipRes.headers['x-archive-format'], 'zip');
+  assert.match(lastArchiveCmd, /LC_ALL="\$LOC" LANG="\$LOC" zip -q -r - -- 'папка '\\''тест'\\'' \$\(id\)'$/);
+});
+
+test('PYZIP_SCRIPT produces UTF-8 Bit 11 ZIP readable with Cyrillic names on Windows', () => {
+  assert.equal(PYZIP_SCRIPT.includes("'"), false, 'PYZIP_SCRIPT must not contain single quotes');
+  const pyBin = ['python', 'python3'].find((bin) => {
+    const chk = spawnSync(bin, ['--version'], { stdio: 'ignore' });
+    return chk.status === 0;
+  });
+  if (!pyBin) return;
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-pyzip-utf8-'));
+  const tmpZip = `${tmpRoot}.zip`;
+  try {
+    fs.mkdirSync(path.join(tmpRoot, 'Тест папка', 'Пустая папка'), { recursive: true });
+    fs.writeFileSync(path.join(tmpRoot, 'Тест папка', 'Привет мир.txt'), 'UTF-8 content', 'utf8');
+
+    const pyRun = spawnSync(pyBin, ['-c', PYZIP_SCRIPT, tmpRoot, 'Тест папка'], { maxBuffer: 10 * 1024 * 1024 });
+    assert.equal(pyRun.status, 0, pyRun.stderr.toString('utf8'));
+    const zipBuf = pyRun.stdout;
+    assert.ok(zipBuf.length > 50);
+
+    // Verify General Purpose Bit 11 (0x0800) in both Local File Header and Central Directory
+    const lfhFlag = zipBuf.readUInt16LE(6);
+    const cdOffset = zipBuf.indexOf(Buffer.from([0x50, 0x4B, 0x01, 0x02]));
+    assert.ok(cdOffset > 0);
+    const cdFlag = zipBuf.readUInt16LE(cdOffset + 8);
+    assert.equal(Boolean(lfhFlag & 0x0800), true, `LFH missing UTF-8 bit: 0x${lfhFlag.toString(16)}`);
+    assert.equal(Boolean(cdFlag & 0x0800), true, `CD missing UTF-8 bit: 0x${cdFlag.toString(16)}`);
+
+    if (process.platform === 'win32') {
+      fs.writeFileSync(tmpZip, zipBuf);
+      const ps = spawnSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-Command',
+          '[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[System.IO.Compression.ZipFile]::OpenRead($env:Z); $z.Entries | ForEach-Object { $_.FullName }; $z.Dispose()',
+        ],
+        { env: { ...process.env, Z: tmpZip }, encoding: 'utf8' }
+      );
+      assert.equal(ps.status, 0, ps.stderr);
+      const names = ps.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).sort();
+      assert.deepEqual(names, ['Тест папка/Привет мир.txt', 'Тест папка/Пустая папка/']);
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    fs.rmSync(tmpZip, { force: true });
+  }
+});
+
+function httpPostJson(urlPath, bodyObj, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const payload = JSON.stringify(bodyObj);
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        path: urlPath,
+        method: 'POST',
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+          ...headers,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try { json = JSON.parse(raw); } catch (_) {}
+          resolve({ status: res.statusCode, headers: res.headers, raw, json });
+        });
+      }
+    );
+    req.on('error', reject);
+    req.write(payload);
+    req.end();
+  });
+}
+
+test('Helper functions sanitize dir names, build du command, and parse MODE=b/k output', () => {
+  assert.deepEqual(
+    sanitizeDirNames('/', ['proc', 'sys', 'dev', 'run', 'home', '..', '.', 'a/b', 'home', 'var']),
+    ['home', 'var']
+  );
+  assert.deepEqual(
+    sanitizeDirNames('/srv', ['proc', "папка 'тест'"]),
+    ['proc', "папка 'тест'"]
+  );
+  const cmd = buildDirSizesCommand('/srv', ['demo', "a'b"]);
+  assert.match(cmd, /du -s"\$MODE" -- 'demo' 'a'\\''b'/);
+
+  assert.deepEqual(
+    parseDuOutput('MODE=b\n1234\tdemo\n5678\tпапка тест\n'),
+    { demo: 1234, 'папка тест': 5678 }
+  );
+  assert.deepEqual(
+    parseDuOutput('MODE=k\n10\tdemo\n'),
+    { demo: 10240 }
+  );
+});
+
+test('POST /api/sftp/dir-sizes enforces auth and returns parsed folder sizes', async () => {
+  const token = getSessionToken();
+
+  const noTok = await httpPostJson('/api/sftp/dir-sizes', { path: '/srv', names: ['demo'] });
+  assert.equal(noTok.status, 401);
+  assert.equal(noTok.json.code, 'AUTH_REQUIRED');
+
+  const emptyNames = await httpPostJson(
+    '/api/sftp/dir-sizes',
+    { path: '/', names: ['proc', 'sys', '..'] },
+    { 'X-Panel-Token': token, 'X-Session-Id': 'sftp-dir' }
+  );
+  assert.equal(emptyNames.status, 200);
+  assert.deepEqual(emptyNames.json.sizes, {});
+
+  const res = await httpPostJson(
+    '/api/sftp/dir-sizes',
+    { path: '/srv', names: ['demo', "папка 'тест'"] },
+    { 'X-Panel-Token': token, 'X-Session-Id': 'sftp-dir' }
+  );
   assert.equal(res.status, 200);
-  assert.equal(res.headers['content-type'], 'application/zip');
-  assert.equal(res.headers['x-archive-format'], 'zip');
-  assert.match(res.headers['content-disposition'], /filename\*=UTF-8''/);
-  assert.ok(res.body.toString('binary').includes('MOCK_ZIP_ARCHIVE'));
-  assert.equal(lastArchiveCmd, "cd '/srv' && zip -q -r - -- 'папка '\\''тест'\\'' $(id)'");
+  assert.equal(res.json.ok, true);
+  assert.equal(res.json.sizes.demo, 4096);
+  assert.equal(res.json.sizes["папка 'тест'"], 1048576);
 });
 
 test('GET /api/sftp/download-dir falls back to tar.gz when zip is unavailable and resolves symlinked dirs', async () => {

@@ -2506,9 +2506,46 @@ $('#btnInstallSshKey').addEventListener('click', async () => {
 
 // --- SFTP File Manager ---
 function formatBytes(b) {
-  if (b < 1024) return `${b} B`;
-  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
-  return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  const num = Number(b);
+  if (!Number.isFinite(num) || num < 0) return '—';
+  if (num < 1024) return `${Math.round(num)} B`;
+  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+  if (num < 1024 * 1024 * 1024) return `${(num / (1024 * 1024)).toFixed(1)} MB`;
+  if (num < 1024 * 1024 * 1024 * 1024) return `${(num / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  return `${(num / (1024 * 1024 * 1024 * 1024)).toFixed(2)} TB`;
+}
+
+async function loadSftpDirSizes(dirPath, items, targetTabId) {
+  const tab = getDeviceTab(targetTabId);
+  if (!tab || !tab.connected) return;
+  const dirs = (items || []).filter((i) => i.type === 'dir');
+  if (dirs.length === 0) return;
+
+  tab.sftpSizeReqId = (tab.sftpSizeReqId || 0) + 1;
+  const reqId = tab.sftpSizeReqId;
+  for (const d of dirs) d.dirSizeLoading = true;
+  if (state.activeDeviceTabId === targetTabId) renderSftp();
+
+  try {
+    const res = await api('/api/sftp/dir-sizes', {
+      method: 'POST',
+      sessionId: targetTabId,
+      body: JSON.stringify({ path: dirPath, names: dirs.map((d) => d.name) }),
+    });
+    if (tab.sftpPath !== dirPath || tab.sftpSizeReqId !== reqId) return;
+    const sizes = res.sizes || {};
+    for (const d of dirs) {
+      d.dirSizeLoading = false;
+      if (typeof sizes[d.name] === 'number' && Number.isFinite(sizes[d.name])) {
+        d.dirSize = sizes[d.name];
+      }
+    }
+    if (state.activeDeviceTabId === targetTabId) renderSftp();
+  } catch (_) {
+    if (tab.sftpPath !== dirPath || tab.sftpSizeReqId !== reqId) return;
+    for (const d of dirs) d.dirSizeLoading = false;
+    if (state.activeDeviceTabId === targetTabId) renderSftp();
+  }
 }
 
 async function loadSftpDir(dirPath, targetTabId) {
@@ -2525,6 +2562,7 @@ async function loadSftpDir(dirPath, targetTabId) {
       $('#sftpPathInput').value = state.sftpPath;
       renderSftp();
     }
+    loadSftpDirSizes(tab.sftpPath, tab.sftpItems, targetTabId);
   } catch (err) {
     if (state.activeDeviceTabId === targetTabId && err.code !== 'NOT_CONNECTED') {
       toast(err.message, 'err');
@@ -2567,7 +2605,7 @@ function renderSftp() {
                 : `<div class="item-title mono wrap-anywhere">📄 ${escapeHtml(item.name)}</div>`
             }
           </div>
-          <span class="badge mono">${isDir ? 'папка' : formatBytes(item.size)}</span>
+          <span class="badge mono">${isDir ? (typeof item.dirSize === 'number' ? formatBytes(item.dirSize) : (item.dirSizeLoading ? 'папка · ...' : 'папка')) : formatBytes(item.size)}</span>
         </div>
         <div class="item-actions">
           ${

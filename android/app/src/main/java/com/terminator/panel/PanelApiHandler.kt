@@ -27,12 +27,53 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.random.Random
 
+const val SFTP_PYZIP_SCRIPT: String =
+    "import io, os, stat, sys, time, shutil, zipfile\n" +
+        "class PipeOut(io.RawIOBase):\n" +
+        "    def __init__(self, raw): self._raw = raw\n" +
+        "    def writable(self): return True\n" +
+        "    def seekable(self): return False\n" +
+        "    def write(self, b): return self._raw.write(b)\n" +
+        "    def flush(self): self._raw.flush()\n" +
+        "parent, target = sys.argv[1], sys.argv[2]\n" +
+        "os.chdir(parent)\n" +
+        "def clean_name(p): return p.replace(os.sep, \"/\").lstrip(\"/\").encode(\"utf-8\", \"replace\").decode(\"utf-8\")\n" +
+        "def dos_dt(st):\n" +
+        "    tm = time.localtime(st.st_mtime)\n" +
+        "    return (max(tm.tm_year, 1980), tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)\n" +
+        "with zipfile.ZipFile(PipeOut(sys.stdout.buffer), \"w\", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:\n" +
+        "    for root, dirs, files in os.walk(target, followlinks=False):\n" +
+        "        rel_root = \"\" if root == \".\" else root[2:] if root.startswith(\"./\") else root\n" +
+        "        if rel_root and not dirs and not files:\n" +
+        "            try:\n" +
+        "                st = os.lstat(rel_root)\n" +
+        "                arc = clean_name(rel_root).rstrip(\"/\") + \"/\"\n" +
+        "                if arc != \"/\":\n" +
+        "                    zi = zipfile.ZipInfo(arc, date_time=dos_dt(st))\n" +
+        "                    zi.external_attr = ((st.st_mode & 0xFFFF) << 16) | 0x10\n" +
+        "                    zf.writestr(zi, b\"\")\n" +
+        "            except OSError:\n" +
+        "                pass\n" +
+        "        for f in files:\n" +
+        "            full = os.path.join(root, f)\n" +
+        "            rel = os.path.join(rel_root, f) if rel_root else f\n" +
+        "            try:\n" +
+        "                st = os.lstat(full)\n" +
+        "                if not stat.S_ISREG(st.st_mode): continue\n" +
+        "                zi = zipfile.ZipInfo(clean_name(rel), date_time=dos_dt(st))\n" +
+        "                zi.compress_type = zipfile.ZIP_DEFLATED\n" +
+        "                zi.external_attr = (st.st_mode & 0xFFFF) << 16\n" +
+        "                with open(full, \"rb\") as src, zf.open(zi, \"w\") as dst:\n" +
+        "                    shutil.copyfileobj(src, dst, 65536)\n" +
+        "            except OSError:\n" +
+        "                continue"
+
 class PanelApiHandler(
     private val store: DataStore,
     private val ssh: SshManager
 ) {
     companion object {
-        const val APP_VERSION = "1.3.1"
+        const val APP_VERSION = "1.3.2"
         const val GITHUB_REPO = "dz633187-star/terminator-panel"
     }
 
@@ -90,6 +131,7 @@ class PanelApiHandler(
                 m == "POST" && p == "/api/sftp/write" -> handleSftpWrite(req)
                 m == "GET" && p == "/api/sftp/download" -> handleSftpDownload(req)
                 m == "GET" && p == "/api/sftp/download-dir" -> handleSftpDownloadDir(req)
+                m == "POST" && p == "/api/sftp/dir-sizes" -> handleSftpDirSizes(req)
                 m == "POST" && p == "/api/sftp/mkdir" -> handleSftpMkdir(req)
                 m == "POST" && p == "/api/sftp/delete" -> handleSftpDelete(req)
                 m == "GET" && p == "/api/services" -> handleServicesList(req)
@@ -1902,25 +1944,26 @@ class PanelApiHandler(
         }
 
         val detectRes = ssh.exec(
-            "if command -v zip >/dev/null 2>&1; then echo zip; elif command -v tar >/dev/null 2>&1; then echo tar; else echo none; fi",
+            "if command -v python3 >/dev/null 2>&1; then echo pyzip; elif command -v zip >/dev/null 2>&1; then echo zip; elif command -v tar >/dev/null 2>&1; then echo tar; else echo none; fi",
             5000,
             sessionId
         )
         val tool = detectRes.stdout.trim().split(Regex("\\s+")).firstOrNull() ?: "none"
-        if (tool != "zip" && tool != "tar") {
-            return errJson(500, "На сервере не найдены утилиты zip или tar для создания архива")
+        if (tool != "pyzip" && tool != "zip" && tool != "tar") {
+            return errJson(500, "На сервере не найдены утилиты python3, zip или tar для создания архива")
         }
 
         val isRoot = archivePath == "/"
         val parentDir = if (isRoot) "/" else archivePath.substringBeforeLast('/').ifEmpty { "/" }
         val targetName = if (isRoot) "." else archivePath.substringAfterLast('/')
         val baseName = displayName.replace(Regex("[\\\\/]"), "_").ifBlank { "folder" }
-        val filename = if (tool == "zip") "$baseName.zip" else "$baseName.tar.gz"
-        val contentType = if (tool == "zip") "application/zip" else "application/gzip"
-        val cmd = if (tool == "zip") {
-            "cd ${shellSingleQuote(parentDir)} && zip -q -r - -- ${shellSingleQuote(targetName)}"
-        } else {
-            "tar -czf - -C ${shellSingleQuote(parentDir)} -- ${shellSingleQuote(targetName)}"
+        val isZip = tool == "pyzip" || tool == "zip"
+        val filename = if (isZip) "$baseName.zip" else "$baseName.tar.gz"
+        val contentType = if (isZip) "application/zip" else "application/gzip"
+        val cmd = when (tool) {
+            "pyzip" -> "python3 -c ${shellSingleQuote(SFTP_PYZIP_SCRIPT)} ${shellSingleQuote(parentDir)} ${shellSingleQuote(targetName)}"
+            "zip" -> "LOC=\$(locale -a 2>/dev/null | grep -im1 -E \"^(c|en_us|ru_ru)\\.utf-?8\$\" || echo C.UTF-8); cd ${shellSingleQuote(parentDir)} && LC_ALL=\"\$LOC\" LANG=\"\$LOC\" zip -q -r - -- ${shellSingleQuote(targetName)}"
+            else -> "tar -czf - -C ${shellSingleQuote(parentDir)} -- ${shellSingleQuote(targetName)}"
         }
 
         val maxBytes = 100 * 1024 * 1024
@@ -1942,9 +1985,61 @@ class PanelApiHandler(
             limitedOut.toByteArray(),
             mapOf(
                 "Content-Disposition" to buildContentDisposition(filename),
-                "X-Archive-Format" to tool
+                "X-Archive-Format" to if (isZip) "zip" else "tar"
             )
         )
+    }
+
+    private fun handleSftpDirSizes(req: HttpRequest): HttpResponse {
+        val body = parseBody(req)
+        val sessionId = getSessionId(req, body)
+        val cleanPath = normalizeDirPath(body.optString("path"))
+        if (cleanPath.isEmpty()) return errJson(400, "Не указан путь к папке")
+
+        val virtualRootDirs = setOf("proc", "sys", "dev", "run")
+        val rawNames = body.optJSONArray("names")
+        val seen = LinkedHashSet<String>()
+        if (rawNames != null) {
+            for (i in 0 until rawNames.length()) {
+                val name = rawNames.optString(i, "")
+                if (name.isEmpty() || name == "." || name == ".." || name.contains('/') || name.contains('\u0000')) continue
+                if (cleanPath == "/" && virtualRootDirs.contains(name)) continue
+                seen.add(name)
+                if (seen.size >= 200) break
+            }
+        }
+        val sizesObj = JSONObject()
+        if (seen.isEmpty()) {
+            return okJson(JSONObject().put("path", cleanPath).put("sizes", sizesObj))
+        }
+
+        val quotedNames = seen.joinToString(" ") { shellSingleQuote(it) }
+        val cmd = listOf(
+            "cd ${shellSingleQuote(cleanPath)} 2>/dev/null || exit 1",
+            "if du -sb /dev/null >/dev/null 2>&1; then MODE=b; else MODE=k; fi",
+            "echo \"MODE=\$MODE\"",
+            "if command -v timeout >/dev/null 2>&1; then timeout 10 du -s\"\$MODE\" -- $quotedNames 2>/dev/null || true; else du -s\"\$MODE\" -- $quotedNames 2>/dev/null || true; fi"
+        ).joinToString("; ")
+
+        val out = ssh.exec(cmd, 13000, sessionId)
+        var multiplier = 1024L
+        for (line in out.stdout.lineSequence()) {
+            when (line) {
+                "MODE=b" -> multiplier = 1L
+                "MODE=k" -> multiplier = 1024L
+                else -> {
+                    val tabIdx = line.indexOf('\t')
+                    if (tabIdx > 0) {
+                        val rawVal = line.substring(0, tabIdx).toLongOrNull()
+                        val name = line.substring(tabIdx + 1)
+                        if (rawVal != null && rawVal >= 0L) {
+                            sizesObj.put(name, rawVal * multiplier)
+                        }
+                    }
+                }
+            }
+        }
+        return okJson(JSONObject().put("path", cleanPath).put("sizes", sizesObj))
     }
 
     private fun handleSftpMkdir(req: HttpRequest): HttpResponse {
