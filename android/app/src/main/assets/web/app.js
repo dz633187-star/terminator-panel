@@ -2532,6 +2532,21 @@ async function loadSftpDir(dirPath, targetTabId) {
   }
 }
 
+function downloadSftpDirectory(dirPath) {
+  if (!state.connected) {
+    toast('Сначала подключитесь по SSH к серверу', 'err');
+    return;
+  }
+  const clean = String(dirPath || '').trim() || '/';
+  const sid = state.activeDeviceTabId || 'default';
+  toast('Подготовка архива папки...');
+  if (window.AndroidBridge?.downloadSftpDir) {
+    window.AndroidBridge.downloadSftpDir(clean, sid);
+  } else {
+    location.href = `/api/sftp/download-dir?path=${encodeURIComponent(clean)}&sessionId=${encodeURIComponent(sid)}&token=${encodeURIComponent(getPanelToken())}`;
+  }
+}
+
 function renderSftp() {
   const tbody = $('#sftpTableBody');
   if (state.sftpItems.length === 0) {
@@ -2557,7 +2572,8 @@ function renderSftp() {
         <div class="item-actions">
           ${
             isDir
-              ? `<button type="button" class="btn btn-secondary btn-sm" data-sftp-action="dir" data-path="${escapeHtml(fullPath)}">Открыть</button>`
+              ? `<button type="button" class="btn btn-secondary btn-sm" data-sftp-action="dir" data-path="${escapeHtml(fullPath)}">Открыть</button>
+                 <button type="button" class="btn btn-ghost btn-sm" data-sftp-action="download-dir" data-path="${escapeHtml(fullPath)}">Скачать</button>`
               : `<button type="button" class="btn btn-secondary btn-sm" data-sftp-action="edit" data-path="${escapeHtml(fullPath)}">Редактор</button>
                  <button type="button" class="btn btn-ghost btn-sm" data-sftp-action="download" data-path="${escapeHtml(fullPath)}">Скачать</button>`
           }
@@ -2575,6 +2591,7 @@ $('#sftpTableBody').addEventListener('click', (e) => {
   const path = btn.dataset.path;
   if (action === 'dir') loadSftpDir(path);
   else if (action === 'edit') openSftpFile(path);
+  else if (action === 'download-dir') downloadSftpDirectory(path);
   else if (action === 'download') {
     if (window.AndroidBridge?.downloadSftp) {
       window.AndroidBridge.downloadSftp(path, state.activeDeviceTabId || 'default');
@@ -2621,6 +2638,7 @@ $('#btnSaveFile').addEventListener('click', async () => {
 $('#btnCloseEditor').addEventListener('click', () => $('#editorDrawer').classList.add('hidden'));
 $('#btnSftpGo').addEventListener('click', () => loadSftpDir($('#sftpPathInput').value.trim()));
 $('#btnSftpRefresh').addEventListener('click', () => loadSftpDir(state.sftpPath));
+$('#btnSftpDownloadCurrent').addEventListener('click', () => downloadSftpDirectory(state.sftpPath || '/'));
 $('#btnSftpUp').addEventListener('click', () => {
   const parts = state.sftpPath.split('/').filter(Boolean);
   parts.pop();

@@ -349,7 +349,7 @@ class LocalHttpWsServer(
                 if (!isAllowedOrigin(headers["origin"]) || (fetchSite.isNotEmpty() && fetchSite != "same-origin" && fetchSite != "none")) {
                     HttpResponse.json(403, """{"ok":false,"code":"FORBIDDEN_ORIGIN","error":"Запрос отклонён (недопустимый Origin)"}""")
                 } else {
-                    val allowQuery = path == "/api/sftp/download"
+                    val allowQuery = path == "/api/sftp/download" || path == "/api/sftp/download-dir"
                     val tok = extractBearerOrHeaderToken(headers).ifEmpty { if (allowQuery) query["token"].orEmpty().trim() else "" }
                     if (!isValidToken(tok)) {
                         HttpResponse.json(401, """{"ok":false,"code":"AUTH_REQUIRED","error":"Требуется токен локальной сессии"}""")

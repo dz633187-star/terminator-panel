@@ -619,6 +619,67 @@ class SSHManager {
     return this.getStatus(sessionId);
   }
 
+  execStream(command, sessionId = 'default') {
+    const s = this.getSession(sessionId);
+    return new Promise((resolve, reject) => {
+      if (!s.client || !s.connected) {
+        return reject(new Error('NOT_CONNECTED'));
+      }
+
+      const gen = s.generation;
+      const client = s.client;
+      let settled = false;
+      let cleaned = false;
+      let activeStream = null;
+
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        s.activeOps.delete(cancelOp);
+        try { activeStream?.close(); } catch (_) {}
+        try { activeStream?.destroy(); } catch (_) {}
+      };
+
+      const cancelOp = (cancelErr) => {
+        cleanup();
+        if (!settled) {
+          settled = true;
+          reject(cancelErr || makeSupersededError());
+        }
+      };
+      s.activeOps.add(cancelOp);
+
+      try {
+        client.exec(command, (err, stream) => {
+          if (settled || cleaned || s.generation !== gen) {
+            try { stream?.close(); } catch (_) {}
+            try { stream?.destroy(); } catch (_) {}
+            cleanup();
+            if (!settled) {
+              settled = true;
+              reject(makeSupersededError());
+            }
+            return;
+          }
+          if (err) {
+            cleanup();
+            settled = true;
+            return reject(err);
+          }
+          activeStream = stream;
+          settled = true;
+          resolve({ stream, cleanup });
+        });
+      } catch (err) {
+        cleanup();
+        if (!settled) {
+          settled = true;
+          reject(s.generation !== gen ? makeSupersededError() : err);
+        }
+      }
+    });
+  }
+
   exec(command, timeoutMs = 15000, sessionId = 'default') {
     const s = this.getSession(sessionId);
     return new Promise((resolve, reject) => {

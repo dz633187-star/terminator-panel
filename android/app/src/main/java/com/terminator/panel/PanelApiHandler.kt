@@ -32,7 +32,7 @@ class PanelApiHandler(
     private val ssh: SshManager
 ) {
     companion object {
-        const val APP_VERSION = "1.3.0"
+        const val APP_VERSION = "1.3.1"
         const val GITHUB_REPO = "dz633187-star/terminator-panel"
     }
 
@@ -89,6 +89,7 @@ class PanelApiHandler(
                 m == "GET" && p == "/api/sftp/read" -> handleSftpRead(req)
                 m == "POST" && p == "/api/sftp/write" -> handleSftpWrite(req)
                 m == "GET" && p == "/api/sftp/download" -> handleSftpDownload(req)
+                m == "GET" && p == "/api/sftp/download-dir" -> handleSftpDownloadDir(req)
                 m == "POST" && p == "/api/sftp/mkdir" -> handleSftpMkdir(req)
                 m == "POST" && p == "/api/sftp/delete" -> handleSftpDelete(req)
                 m == "GET" && p == "/api/services" -> handleServicesList(req)
@@ -1856,6 +1857,93 @@ class PanelApiHandler(
             "application/octet-stream",
             bytes,
             mapOf("Content-Disposition" to "attachment; filename=\"$encoded\"")
+        )
+    }
+
+    private fun shellSingleQuote(str: String): String =
+        "'" + str.replace("'", "'\\''") + "'"
+
+    private fun normalizeDirPath(raw: String): String {
+        if (raw.isEmpty() || raw.contains('\u0000')) return ""
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        if (trimmed == "/") return "/"
+        return trimmed.trimEnd('/').ifEmpty { "/" }
+    }
+
+    private fun buildContentDisposition(filename: String): String {
+        val clean = filename.replace(Regex("[\\r\\n\"]"), "_")
+        val ascii = clean.replace(Regex("[^\\x20-\\x7E]"), "_").ifBlank { "archive" }
+        val rfc5987 = URLEncoder.encode(clean, "UTF-8").replace("+", "%20")
+        return "attachment; filename=\"$ascii\"; filename*=UTF-8''$rfc5987"
+    }
+
+    private fun handleSftpDownloadDir(req: HttpRequest): HttpResponse {
+        val sessionId = getSessionId(req)
+        val cleanPath = normalizeDirPath(req.query["path"] ?: "")
+        if (cleanPath.isEmpty()) return errJson(400, "Не указан путь к папке")
+
+        val displayName = if (cleanPath == "/") "root" else cleanPath.substringAfterLast('/').ifBlank { "folder" }
+        var archivePath = cleanPath
+        try {
+            ssh.withSftp(sessionId) { sftp ->
+                val attrs = sftp.stat(cleanPath)
+                if (!attrs.isDir) {
+                    throw IllegalArgumentException("Указанный путь не является папкой")
+                }
+                val lattrs = sftp.lstat(cleanPath)
+                if (lattrs.isLink) {
+                    val real = normalizeDirPath(sftp.realpath(cleanPath))
+                    if (real.isNotEmpty()) archivePath = real
+                }
+            }
+        } catch (e: IllegalArgumentException) {
+            return errJson(400, e.message ?: "Указанный путь не является папкой")
+        }
+
+        val detectRes = ssh.exec(
+            "if command -v zip >/dev/null 2>&1; then echo zip; elif command -v tar >/dev/null 2>&1; then echo tar; else echo none; fi",
+            5000,
+            sessionId
+        )
+        val tool = detectRes.stdout.trim().split(Regex("\\s+")).firstOrNull() ?: "none"
+        if (tool != "zip" && tool != "tar") {
+            return errJson(500, "На сервере не найдены утилиты zip или tar для создания архива")
+        }
+
+        val isRoot = archivePath == "/"
+        val parentDir = if (isRoot) "/" else archivePath.substringBeforeLast('/').ifEmpty { "/" }
+        val targetName = if (isRoot) "." else archivePath.substringAfterLast('/')
+        val baseName = displayName.replace(Regex("[\\\\/]"), "_").ifBlank { "folder" }
+        val filename = if (tool == "zip") "$baseName.zip" else "$baseName.tar.gz"
+        val contentType = if (tool == "zip") "application/zip" else "application/gzip"
+        val cmd = if (tool == "zip") {
+            "cd ${shellSingleQuote(parentDir)} && zip -q -r - -- ${shellSingleQuote(targetName)}"
+        } else {
+            "tar -czf - -C ${shellSingleQuote(parentDir)} -- ${shellSingleQuote(targetName)}"
+        }
+
+        val maxBytes = 100 * 1024 * 1024
+        val limitedOut = object : ByteArrayOutputStream() {
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                if (size() + len > maxBytes) {
+                    throw IllegalStateException("Архив превышает 100 МБ — используйте системное сохранение")
+                }
+                super.write(b, off, len)
+            }
+        }
+        val (exitCode, stderr) = ssh.execStreamToOutput(cmd, limitedOut, sessionId)
+        if (exitCode != 0 && limitedOut.size() == 0) {
+            return errJson(500, stderr.trim().ifBlank { "Не удалось создать архив папки (exit $exitCode)" })
+        }
+        return HttpResponse.bytes(
+            200,
+            contentType,
+            limitedOut.toByteArray(),
+            mapOf(
+                "Content-Disposition" to buildContentDisposition(filename),
+                "X-Archive-Format" to tool
+            )
         )
     }
 

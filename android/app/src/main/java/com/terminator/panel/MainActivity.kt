@@ -41,6 +41,8 @@ class MainActivity : AppCompatActivity() {
     private var pendingSaveContent: String? = null
     private var pendingSftpPath: String? = null
     private var pendingSftpSession: String = "default"
+    private var pendingSftpIsDir: Boolean = false
+    private var pendingSftpArchiveCmd: String? = null
 
     private val openDocLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val cb = filePathCallback
@@ -75,19 +77,39 @@ class MainActivity : AppCompatActivity() {
     private val createSftpDocLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
         val remotePath = pendingSftpPath
         val sessionId = pendingSftpSession
+        val isDir = pendingSftpIsDir
+        val archiveCmd = pendingSftpArchiveCmd
         pendingSftpPath = null
+        pendingSftpIsDir = false
+        pendingSftpArchiveCmd = null
         if (uri != null && !remotePath.isNullOrBlank()) {
             thread(start = true, isDaemon = true) {
                 try {
-                    sshManager.withSftp(sessionId) { sftp ->
-                        contentResolver.openOutputStream(uri)?.use { out ->
-                            sftp.get(remotePath).use { inp ->
-                                inp.copyTo(out)
+                    if (isDir && !archiveCmd.isNullOrBlank()) {
+                        val result = contentResolver.openOutputStream(uri)?.use { out ->
+                            sshManager.execStreamToOutput(archiveCmd, out, sessionId)
+                        }
+                        if (result != null && result.first != 0) {
+                            val errText = result.second.trim().ifBlank { "exit ${result.first}" }
+                            runOnUiThread {
+                                Toast.makeText(this, "Архив завершён с предупреждением: $errText", Toast.LENGTH_LONG).show()
+                            }
+                        } else {
+                            runOnUiThread {
+                                Toast.makeText(this, "Папка скачана", Toast.LENGTH_SHORT).show()
                             }
                         }
-                    }
-                    runOnUiThread {
-                        Toast.makeText(this, "Файл скачан", Toast.LENGTH_SHORT).show()
+                    } else {
+                        sshManager.withSftp(sessionId) { sftp ->
+                            contentResolver.openOutputStream(uri)?.use { out ->
+                                sftp.get(remotePath).use { inp ->
+                                    inp.copyTo(out)
+                                }
+                            }
+                        }
+                        runOnUiThread {
+                            Toast.makeText(this, "Файл скачан", Toast.LENGTH_SHORT).show()
+                        }
                     }
                 } catch (err: Exception) {
                     runOnUiThread {
@@ -266,8 +288,70 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 pendingSftpPath = remotePath
                 pendingSftpSession = sessionId.ifBlank { "default" }
+                pendingSftpIsDir = false
+                pendingSftpArchiveCmd = null
                 val name = remotePath.substringAfterLast('/').ifBlank { "file" }
                 createSftpDocLauncher.launch(name)
+            }
+        }
+
+        @JavascriptInterface
+        fun downloadSftpDir(remotePath: String, sessionId: String) {
+            val sid = sessionId.ifBlank { "default" }
+            val cleanPath = remotePath.trim().let { if (it == "/") "/" else it.trimEnd('/').ifEmpty { "/" } }
+            if (cleanPath.isEmpty() || cleanPath.contains('\u0000')) {
+                runOnUiThread {
+                    Toast.makeText(this@MainActivity, "Не указан путь к папке", Toast.LENGTH_SHORT).show()
+                }
+                return
+            }
+            thread(start = true, isDaemon = true) {
+                try {
+                    var archivePath = cleanPath
+                    sshManager.withSftp(sid) { sftp ->
+                        val attrs = sftp.stat(cleanPath)
+                        if (!attrs.isDir) {
+                            throw IllegalArgumentException("Указанный путь не является папкой")
+                        }
+                        val lattrs = sftp.lstat(cleanPath)
+                        if (lattrs.isLink) {
+                            val real = sftp.realpath(cleanPath).trim().let { if (it == "/") "/" else it.trimEnd('/').ifEmpty { "/" } }
+                            if (real.isNotEmpty()) archivePath = real
+                        }
+                    }
+                    val detectRes = sshManager.exec(
+                        "if command -v zip >/dev/null 2>&1; then echo zip; elif command -v tar >/dev/null 2>&1; then echo tar; else echo none; fi",
+                        5000,
+                        sid
+                    )
+                    val tool = detectRes.stdout.trim().split(Regex("\\s+")).firstOrNull() ?: "none"
+                    if (tool != "zip" && tool != "tar") {
+                        throw IllegalStateException("На сервере не найдены утилиты zip или tar")
+                    }
+                    val quote: (String) -> String = { s -> "'" + s.replace("'", "'\\''") + "'" }
+                    val isRoot = archivePath == "/"
+                    val parentDir = if (isRoot) "/" else archivePath.substringBeforeLast('/').ifEmpty { "/" }
+                    val targetName = if (isRoot) "." else archivePath.substringAfterLast('/')
+                    val displayName = (if (cleanPath == "/") "root" else cleanPath.substringAfterLast('/'))
+                        .replace(Regex("[\\\\/]"), "_").ifBlank { "folder" }
+                    val filename = if (tool == "zip") "$displayName.zip" else "$displayName.tar.gz"
+                    val cmd = if (tool == "zip") {
+                        "cd ${quote(parentDir)} && zip -q -r - -- ${quote(targetName)}"
+                    } else {
+                        "tar -czf - -C ${quote(parentDir)} -- ${quote(targetName)}"
+                    }
+                    runOnUiThread {
+                        pendingSftpPath = cleanPath
+                        pendingSftpSession = sid
+                        pendingSftpIsDir = true
+                        pendingSftpArchiveCmd = cmd
+                        createSftpDocLauncher.launch(filename)
+                    }
+                } catch (err: Exception) {
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "Ошибка SFTP: ${err.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
             }
         }
 

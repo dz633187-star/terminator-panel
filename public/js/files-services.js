@@ -216,6 +216,24 @@ async function loadSftpDir(dirPath, targetTabId) {
   }
 }
 
+function buildSftpDirDownloadUrl(dirPath) {
+  return `/api/sftp/download-dir?path=${encodeURIComponent(dirPath)}&sessionId=${encodeURIComponent(state.activeDeviceTabId || 'default')}&token=${encodeURIComponent(getPanelToken())}`;
+}
+
+function triggerSftpDirDownload(dirPath) {
+  if (!state.connected) {
+    toast('Сначала подключитесь по SSH к серверу', 'err');
+    return;
+  }
+  const clean = String(dirPath || '').trim() || '/';
+  toast('Подготовка и скачивание архива папки...');
+  const a = document.createElement('a');
+  a.href = buildSftpDirDownloadUrl(clean);
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
 function renderSftp() {
   const tbody = $('#sftpTableBody');
   if (state.sftpItems.length === 0) {
@@ -243,7 +261,7 @@ function renderSftp() {
               !isDir
                 ? `<button type="button" class="btn btn-secondary btn-sm" data-sftp-action="edit" data-path="${escapeHtml(fullPath)}">Редактор</button>
                    <a class="btn btn-ghost btn-sm" href="/api/sftp/download?path=${encodeURIComponent(fullPath)}&sessionId=${encodeURIComponent(state.activeDeviceTabId || 'default')}&token=${encodeURIComponent(getPanelToken())}">Скачать</a>`
-                : ''
+                : `<button type="button" class="btn btn-ghost btn-sm" data-sftp-action="download-dir" data-path="${escapeHtml(fullPath)}" title="Скачать папку архивом">Скачать</button>`
             }
             <button type="button" class="btn btn-danger btn-sm" data-sftp-action="delete" data-path="${escapeHtml(fullPath)}" data-type="${escapeHtml(item.type)}" data-name="${escapeHtml(item.name)}">Удалить</button>
           </div>
@@ -259,6 +277,7 @@ $('#sftpTableBody').addEventListener('click', (e) => {
   const action = btn.dataset.sftpAction;
   if (action === 'dir') loadSftpDir(btn.dataset.path);
   else if (action === 'edit') window.openSftpFile(btn.dataset.path);
+  else if (action === 'download-dir') triggerSftpDirDownload(btn.dataset.path);
   else if (action === 'delete') window.deleteSftpItem(btn.dataset.path, btn.dataset.type, btn.dataset.name);
 });
 
@@ -307,6 +326,7 @@ $('#btnSaveFile').addEventListener('click', async () => {
 $('#btnCloseEditor').addEventListener('click', () => $('#editorDrawer').classList.add('hidden'));
 $('#btnSftpGo').addEventListener('click', () => loadSftpDir($('#sftpPathInput').value.trim()));
 $('#btnSftpRefresh').addEventListener('click', () => loadSftpDir(state.sftpPath));
+$('#btnSftpDownloadCurrent').addEventListener('click', () => triggerSftpDirDownload(state.sftpPath || '/'));
 $('#btnSftpUp').addEventListener('click', () => {
   const parts = state.sftpPath.split('/').filter(Boolean);
   parts.pop();

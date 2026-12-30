@@ -565,6 +565,67 @@ class SshManager(private val store: DataStore) {
         )
     }
 
+    fun execStreamToOutput(
+        command: String,
+        output: OutputStream,
+        sessionId: String = "default",
+        timeoutMs: Long = 300_000L
+    ): Pair<Int, String> {
+        val s = getSession(sessionId)
+        val sess = s.session
+        if (!s.connected || sess == null || !sess.isConnected) {
+            s.connected = false
+            throw NotConnectedException()
+        }
+        val channel = sess.openChannel("exec") as ChannelExec
+        channel.setCommand(command)
+        channel.inputStream = null
+        val stdoutStream: InputStream = channel.inputStream
+        val stderrStream: InputStream = channel.errStream
+        val errBuf = ByteArrayOutputStream()
+        channel.connect(10_000)
+
+        val tErr = thread(start = true, isDaemon = true) {
+            try {
+                val buf = ByteArray(4096)
+                while (true) {
+                    val n = stderrStream.read(buf)
+                    if (n <= 0) break
+                    if (errBuf.size() < 2048) {
+                        val remain = 2048 - errBuf.size()
+                        errBuf.write(buf, 0, minOf(n, remain))
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+
+        val deadline = System.currentTimeMillis() + timeoutMs
+        val buf = ByteArray(16 * 1024)
+        return try {
+            while (true) {
+                if (System.currentTimeMillis() > deadline) {
+                    throw RuntimeException("SSH command timed out")
+                }
+                val n = stdoutStream.read(buf)
+                if (n < 0) break
+                if (n > 0) {
+                    output.write(buf, 0, n)
+                }
+            }
+            output.flush()
+            while (!channel.isClosed) {
+                if (System.currentTimeMillis() > deadline) {
+                    throw RuntimeException("SSH command timed out")
+                }
+                Thread.sleep(20)
+            }
+            tErr.join(1000)
+            Pair(channel.exitStatus, errBuf.toString(Charsets.UTF_8.name()))
+        } finally {
+            try { channel.disconnect() } catch (_: Exception) {}
+        }
+    }
+
     fun <T> withSftp(sessionId: String = "default", block: (ChannelSftp) -> T): T {
         val s = getSession(sessionId)
         val sess = s.session
