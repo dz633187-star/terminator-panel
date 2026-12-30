@@ -274,27 +274,45 @@ test('Updater rejects bad redirect, non-MZ PE, SHA-256 mismatch, and invalid Aut
   assert.equal(prog.status, 'error');
   assert.match(prog.error, /SHA-256/i);
 
-  // 5. Invalid Authenticode signature rejected and temp EXE cleaned up
+  // 5. Tampered Authenticode signature (HashMismatch) rejected and temp EXE cleaned up
   if (process.platform === 'win32') {
     updater.resetState({
       fetchImpl: async (url) => {
         if (url.includes('api.github.com')) return makeResponse({ jsonBody: releaseMeta(validSha) });
         return makeResponse({ bytes: validPe, headers: { 'content-length': String(validPe.length) } });
       },
-      verifySigImpl: () => ({ valid: false, status: 'NotSigned', statusMessage: 'unsigned' }),
+      verifySigImpl: () => ({ valid: false, status: 'HashMismatch', statusMessage: 'tampered' }),
       spawnImpl: () => { throw new Error('must not spawn'); },
     });
-    const prevAllow = process.env.TERMINATOR_ALLOW_UNSIGNED_UPDATE;
-    delete process.env.TERMINATOR_ALLOW_UNSIGNED_UPDATE;
+    await apiReq('/api/app/update-install', { method: 'POST', headers: auth, body: { downloadUrl: officialUrl, tagName: 'v9.9.9' } });
+    prog = await waitForUpdaterTerminal();
+    assert.equal(prog.status, 'error');
+    assert.match(prog.error, /HashMismatch/i);
+    const badTmpExe = updater.getLastTmpExe();
+    assert.equal(badTmpExe && fs.existsSync(badTmpExe), false);
+
+    // 6. Unsigned official release (NotSigned) with valid PE + SHA-256 is allowed to launch
+    const prevRequire = process.env.TERMINATOR_REQUIRE_AUTHENTICODE;
+    delete process.env.TERMINATOR_REQUIRE_AUTHENTICODE;
+    let spawnedArgs = null;
+    updater.resetState({
+      fetchImpl: async (url) => {
+        if (url.includes('api.github.com')) return makeResponse({ jsonBody: releaseMeta(validSha) });
+        return makeResponse({ bytes: validPe, headers: { 'content-length': String(validPe.length) } });
+      },
+      verifySigImpl: () => ({ valid: false, status: 'NotSigned', statusMessage: 'unsigned' }),
+      spawnImpl: (exe, args) => { spawnedArgs = { exe, args }; return { unref: () => {} }; },
+      exitImpl: () => {},
+    });
     try {
       await apiReq('/api/app/update-install', { method: 'POST', headers: auth, body: { downloadUrl: officialUrl, tagName: 'v9.9.9' } });
       prog = await waitForUpdaterTerminal();
-      assert.equal(prog.status, 'error');
-      assert.match(prog.error, /подпис/i);
-      const tmpExe = updater.getLastTmpExe();
-      assert.equal(tmpExe && fs.existsSync(tmpExe), false);
+      assert.equal(prog.status, 'launching');
+      assert.ok(spawnedArgs && spawnedArgs.args[0] === '--update');
     } finally {
-      if (prevAllow !== undefined) process.env.TERMINATOR_ALLOW_UNSIGNED_UPDATE = prevAllow;
+      const okTmpExe = updater.getLastTmpExe();
+      if (okTmpExe && fs.existsSync(okTmpExe)) fs.unlinkSync(okTmpExe);
+      if (prevRequire !== undefined) process.env.TERMINATOR_REQUIRE_AUTHENTICODE = prevRequire;
     }
   }
 });
